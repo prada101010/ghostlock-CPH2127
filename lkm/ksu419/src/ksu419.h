@@ -29,7 +29,7 @@
 
 #include "uapi/supercall.h"
 
-#define KSU419_VERSION 30000
+#define KSU419_VERSION 32513
 #define KSU419_VERSION_FULL "v3.0.0-k419"
 #define KSU419_PACKAGE "com.sukisu.nova"
 #define KSU419_MAX_PROFILES 256

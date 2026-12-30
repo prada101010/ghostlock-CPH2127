@@ -30,7 +30,7 @@ static void hide_self(void)
 	list_del(&THIS_MODULE->list);
 	module_hidden = true;
 	mutex_unlock(&module_mutex);
-	pr_info("ksu419: unlinked from kernel module list\n");
+	pr_alert("ksu419: unlinked from kernel module list\n");
 }
 
 static void restore_self(void)
@@ -49,12 +49,12 @@ static void restore_self(void)
 
 static int __init ksu419_init(void)
 {
-	pr_info("ksu419: SukiSU " KSU419_VERSION_FULL " initializing\n");
+	pr_alert("ksu419: SukiSU " KSU419_VERSION_FULL " initializing\n");
 	ksu419_resolve_init();
 	ksu419_policy_init();
 	ksu419_supercall_init();
 	hide_self();
-	pr_info("ksu419: ready\n");
+	pr_alert("ksu419: ready\n");
 	return 0;
 }
 
@@ -63,7 +63,7 @@ static void __exit ksu419_exit(void)
 	restore_self();
 	ksu419_supercall_exit();
 	ksu419_policy_exit();
-	pr_info("ksu419: unloaded\n");
+	pr_alert("ksu419: unloaded\n");
 }
 
 module_init(ksu419_init);

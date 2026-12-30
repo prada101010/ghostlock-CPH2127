@@ -29,9 +29,11 @@ echo "[*] sig_enforce=$(cat "$SIG" 2>/dev/null || echo unreadable)"
 
 # hide_module=1 removes /proc/modules entry, so check /sys/module instead.
 if [ -d /sys/module/kernelsu ]; then
-  echo "[*] kernelsu already loaded (initstate=$(cat /sys/module/kernelsu/initstate 2>/dev/null), taint=$(cat /sys/module/kernelsu/taint 2>/dev/null)) -> skipping insmod"
-  rc=0
-else
+  echo "[*] kernelsu already loaded, rmmod to reload fresh build"
+  rmmod kernelsu 2>&1
+  echo "[*] rmmod rc=$?"
+fi
+if [ ! -d /sys/module/kernelsu ]; then
   if [ -z "$KLN" ]; then
     echo "[!] kallsyms_lookup_name address not visible even as root"
     kill "$KLOG_PID" "$SYNC_PID" 2>/dev/null

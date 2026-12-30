@@ -35,7 +35,7 @@ unsigned long ksu419_kln(const char *name)
 #define RESOLVE(ptr, sym)                                                       \
 	do {                                                                    \
 		(ptr) = (typeof(ptr))ksu419_kln(sym);                            \
-		pr_info("ksu419: %-28s %s\n", sym, (ptr) ? "ok" : "missing");   \
+		pr_alert("ksu419: %-28s %s\n", sym, (ptr) ? "ok" : "missing");   \
 	} while (0)
 
 void ksu419_resolve_init(void)

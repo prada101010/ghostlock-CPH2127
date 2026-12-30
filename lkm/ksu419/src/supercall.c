@@ -262,7 +262,7 @@ static void install_fd_tw_func(struct callback_head *cb)
 	int fd = install_ksu_fd(tw->outp);
 
 	if (copy_to_user(tw->outp, &fd, sizeof(fd)))
-		pr_warn("ksu419: fd reply copy failed\n");
+		pr_alert("ksu419: fd reply copy failed\n");
 	kfree(tw);
 }
 
@@ -297,7 +297,7 @@ int ksu419_supercall_init(void)
 	int rc;
 
 	if (!ksu419_tp_sys_enter || !ksu419_p_task_work_add) {
-		pr_warn("ksu419: fd install disabled (tracepoint/task_work unavailable)\n");
+		pr_alert("ksu419: fd install disabled (tracepoint/task_work unavailable)\n");
 		return 0;
 	}
 	rc = tracepoint_probe_register_prio(ksu419_tp_sys_enter,
@@ -307,7 +307,7 @@ int ksu419_supercall_init(void)
 		pr_err("ksu419: tracepoint register failed: %d\n", rc);
 		return 0;
 	}
-	pr_info("ksu419: fd install registered\n");
+	pr_alert("ksu419: fd install registered\n");
 	return 0;
 }
 
