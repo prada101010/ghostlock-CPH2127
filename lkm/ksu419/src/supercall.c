@@ -83,9 +83,15 @@ static long anon_ksu_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 
 		if (!ksu419_uid_granted_root(uid)) {
 			diag_grant_err++;
+			pr_info("ksu419: GRANT_ROOT denied uid=%u pid=%d\n",
+				uid, current->pid);
 			return -EPERM;
 		}
+		pr_info("ksu419: GRANT_ROOT enter uid=%u pid=%d\n",
+			uid, current->pid);
 		ret = ksu419_grant_root(NULL);
+		pr_info("ksu419: GRANT_ROOT ret=%d uid=%u pid=%d\n",
+			ret, uid, current->pid);
 		if (ret)
 			diag_grant_err++;
 		else
@@ -327,7 +333,20 @@ static void install_fd_tw_func(struct callback_head *cb)
 {
 	struct ksu419_install_tw *tw =
 		container_of(cb, struct ksu419_install_tw, cb);
-	int fd;
+	int fd = -1;
+
+	/* do_exit() runs exit_files() before exit_task_work(), so a task that
+	 * exits with this callback still queued has current->files == NULL.
+	 * Calling get_unused_fd_flags() in that state would dereference NULL. */
+	if ((current->flags & PF_EXITING) || !current->files) {
+		diag_fd_skipped++;
+		pr_info("ksu419: fd install skipped on exiting task pid=%d\n",
+			current->pid);
+		if (tw->outp)
+			copy_to_user(tw->outp, &fd, sizeof(fd));
+		kfree(tw);
+		return;
+	}
 
 	if (tw->check_dup && task_has_driver_fd()) {
 		diag_fd_skipped++;
@@ -351,6 +370,8 @@ static void queue_fd_install(int __user *outp, bool cloexec, bool check_dup)
 	struct ksu419_install_tw *tw;
 
 	if (!ksu419_p_task_work_add)
+		return;
+	if ((current->flags & PF_EXITING) || !current->files)
 		return;
 	tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
 	if (!tw)

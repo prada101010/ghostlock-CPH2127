@@ -69,8 +69,20 @@ int ksu419_grant_root(const struct root_profile *rp)
 	new->gid = make_kgid(new->user_ns, rp ? rp->gid : 0);
 	new->suid = new->uid;
 	new->sgid = new->gid;
+	new->euid = new->uid;
+	new->egid = new->gid;
 	new->fsuid = new->uid;
 	new->fsgid = new->gid;
+	new->securebits = 0;
+
+	if (ksu419_p_alloc_uid && ksu419_p_free_uid) {
+		struct user_struct *new_user = ksu419_p_alloc_uid(new->uid);
+
+		if (new_user) {
+			ksu419_p_free_uid(new->user);
+			new->user = new_user;
+		}
+	}
 
 	if (rp && rp->groups_count > 0) {
 		u32 n = min_t(u32, rp->groups_count, KSU_MAX_GROUPS);
@@ -80,6 +92,7 @@ int ksu419_grant_root(const struct root_profile *rp)
 			for (i = 0; i < n; i++)
 				GROUP_AT(gi, i) = make_kgid(new->user_ns, rp->groups[i]);
 			set_groups(new, gi);
+			put_group_info(gi);
 		}
 	} else {
 		gi = groups_alloc(0);
@@ -88,6 +101,7 @@ int ksu419_grant_root(const struct root_profile *rp)
 			return -ENOMEM;
 		}
 		set_groups(new, gi);
+		put_group_info(gi);
 	}
 
 	if (rp) {

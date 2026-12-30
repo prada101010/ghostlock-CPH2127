@@ -15,6 +15,8 @@ static unsigned long ksu419_kln_addr;
 module_param_named(kln, ksu419_kln_addr, ulong, 0);
 
 int (*ksu419_p_task_work_add)(struct task_struct *, struct callback_head *, bool);
+struct user_struct *(*ksu419_p_alloc_uid)(kuid_t);
+void (*ksu419_p_free_uid)(struct user_struct *);
 struct tracepoint *ksu419_tp_sys_enter;
 unsigned long *ksu419_sys_call_table;
 int (*ksu419_p_set_memory_rw)(unsigned long, int);
@@ -42,6 +44,8 @@ unsigned long ksu419_kln(const char *name)
 void ksu419_resolve_init(void)
 {
 	RESOLVE(ksu419_p_task_work_add, "task_work_add");
+	RESOLVE(ksu419_p_alloc_uid, "alloc_uid");
+	RESOLVE(ksu419_p_free_uid, "free_uid");
 	RESOLVE(ksu419_tp_sys_enter, "__tracepoint_sys_enter");
 	RESOLVE(ksu419_sys_call_table, "sys_call_table");
 	RESOLVE(ksu419_p_set_memory_rw, "set_memory_rw");

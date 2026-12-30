@@ -41,6 +41,8 @@ unsigned long ksu419_kln(const char *name);
 
 /* Resolved optional symbols; NULL means "feature off", never a panic. */
 extern int (*ksu419_p_task_work_add)(struct task_struct *, struct callback_head *, bool);
+extern struct user_struct *(*ksu419_p_alloc_uid)(kuid_t);
+extern void (*ksu419_p_free_uid)(struct user_struct *);
 extern struct tracepoint *ksu419_tp_sys_enter;
 extern unsigned long *ksu419_sys_call_table;
 extern int (*ksu419_p_set_memory_rw)(unsigned long, int);
