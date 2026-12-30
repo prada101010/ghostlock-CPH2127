@@ -58,6 +58,8 @@ void ksu419_status(const char *fmt, ...)
 	char buf[512];
 	va_list ap;
 	loff_t pos = 0;
+	mm_segment_t old_fs;
+	ssize_t n;
 
 	va_start(ap, fmt);
 	vsnprintf(buf, sizeof(buf), fmt, ap);
@@ -65,8 +67,15 @@ void ksu419_status(const char *fmt, ...)
 
 	f = filp_open("/data/local/tmp/ksu419_status",
 		      O_WRONLY | O_CREAT | O_TRUNC, 0644);
-	if (IS_ERR(f))
+	if (IS_ERR(f)) {
+		pr_alert("ksu419: status filp_open failed %ld\n", PTR_ERR(f));
 		return;
-	kernel_write(f, buf, strlen(buf), &pos);
+	}
+	old_fs = get_fs();
+	set_fs(KERNEL_DS);
+	n = kernel_write(f, buf, strlen(buf), &pos);
+	set_fs(old_fs);
+	if (n < 0)
+		pr_alert("ksu419: status kernel_write failed %zd\n", n);
 	filp_close(f, NULL);
 }

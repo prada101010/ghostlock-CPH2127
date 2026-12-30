@@ -27,23 +27,22 @@ if [ -w "$SIG" ]; then
 fi
 echo "[*] sig_enforce=$(cat "$SIG" 2>/dev/null || echo unreadable)"
 
-# hide_module=1 removes /proc/modules entry, so check /sys/module instead.
 if [ -d /sys/module/kernelsu ]; then
-  echo "[*] kernelsu already loaded, rmmod to reload fresh build"
-  rmmod kernelsu 2>&1
-  echo "[*] rmmod rc=$?"
-fi
-if [ ! -d /sys/module/kernelsu ]; then
+  echo "[*] kernelsu already loaded (initstate=$(cat /sys/module/kernelsu/initstate 2>/dev/null)) -> reuse"
+  echo "[*] status: $(cat /data/local/tmp/ksu419_status 2>/dev/null || echo none)"
+  rc=0
+else
   if [ -z "$KLN" ]; then
     echo "[!] kallsyms_lookup_name address not visible even as root"
     kill "$KLOG_PID" "$SYNC_PID" 2>/dev/null
     sync
     exit 1
   fi
-  echo "[*] insmod /data/local/tmp/kernelsu-k419.ko kln=$KLN hide_module=1"
-  insmod /data/local/tmp/kernelsu-k419.ko kln="$KLN" hide_module=1
+  echo "[*] insmod /data/local/tmp/kernelsu-k419.ko kln=$KLN hide_module=0"
+  insmod /data/local/tmp/kernelsu-k419.ko kln="$KLN" hide_module=0
   rc=$?
   echo "[*] insmod rc=$rc"
+  echo "[*] status: $(cat /data/local/tmp/ksu419_status 2>/dev/null || echo none)"
 fi
 
 echo "[*] dmesg tail:"

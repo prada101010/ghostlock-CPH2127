@@ -16,7 +16,7 @@
 
 extern struct mutex module_mutex;
 
-static int hide_module_param = 1;
+static int hide_module_param = 0;
 module_param_named(hide_module, hide_module_param, int, 0);
 MODULE_PARM_DESC(hide_module, "unlink from /proc/modules, /proc/kallsyms and /sys/module");
 
