@@ -92,7 +92,9 @@ done
 
 "$LLD" -r -o "$OUT/kernelsu.debug.ko" "$OUT"/*.o
 "$OBJCOPY" --strip-debug "$OUT/kernelsu.debug.ko" "$HERE/kernelsu-k419.ko"
+python3 "$HERE/patch-init-reloc.py" "$HERE/kernelsu-k419.ko"
 echo "built $HERE/kernelsu-k419.ko ($(wc -c < "$HERE/kernelsu-k419.ko") bytes)"
 readelf -SW "$HERE/kernelsu-k419.ko" | grep -E "this_module|modinfo|versions|\.plt|\.text|symtab" || true
+readelf -rW "$HERE/kernelsu-k419.ko" | sed -n '/\.rela\.gnu\.linkonce\.this_module/,/^$/p'
 
 bash "$HERE/check-exports.sh" "$HERE/kernelsu-k419.ko"
