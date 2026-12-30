@@ -50,6 +50,8 @@ extern void (*ksu419_p_synchronize_srcu)(struct srcu_struct *);
 extern struct srcu_struct *ksu419_tp_srcu;
 
 void ksu419_resolve_init(void);
+void ksu419_status(const char *fmt, ...);
+extern int ksu419_fd_registered;
 
 /* policy.c */
 struct profile_entry {

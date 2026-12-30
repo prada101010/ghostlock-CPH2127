@@ -9,6 +9,7 @@
  */
 #include "ksu419.h"
 #include <linux/srcu.h>
+#include <stdarg.h>
 
 static unsigned long ksu419_kln_addr;
 module_param_named(kln, ksu419_kln_addr, ulong, 0);
@@ -47,4 +48,25 @@ void ksu419_resolve_init(void)
 	RESOLVE(ksu419_p_set_memory_ro, "set_memory_ro");
 	RESOLVE(ksu419_p_synchronize_srcu, "synchronize_srcu");
 	RESOLVE(ksu419_tp_srcu, "tracepoint_srcu");
+}
+
+/* Write a small human-readable status file so init state is visible even on
+ * kernels that suppress module printk output. */
+void ksu419_status(const char *fmt, ...)
+{
+	struct file *f;
+	char buf[512];
+	va_list ap;
+	loff_t pos = 0;
+
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+
+	f = filp_open("/data/local/tmp/ksu419_status",
+		      O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (IS_ERR(f))
+		return;
+	kernel_write(f, buf, strlen(buf), &pos);
+	filp_close(f, NULL);
 }

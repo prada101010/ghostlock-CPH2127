@@ -54,6 +54,13 @@ static int __init ksu419_init(void)
 	ksu419_policy_init();
 	ksu419_supercall_init();
 	hide_self();
+	ksu419_status(
+		"ksu419 ver=%d uapi=%d tp=%lx tw=%lx fd_registered=%d manager=%u hidden=%d\n",
+		KSU419_VERSION, KERNEL_SU_UAPI_VERSION,
+		(unsigned long)ksu419_tp_sys_enter,
+		(unsigned long)ksu419_p_task_work_add,
+		ksu419_fd_registered, ksu419_get_manager_appid(),
+		(int)module_hidden);
 	pr_alert("ksu419: ready\n");
 	return 0;
 }

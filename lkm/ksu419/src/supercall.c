@@ -10,6 +10,8 @@
 #include "ksu419.h"
 #include <linux/compat.h>
 
+int ksu419_fd_registered;
+
 struct ksu419_fd_ctx {
 	unsigned int flags;
 };
@@ -307,6 +309,7 @@ int ksu419_supercall_init(void)
 		pr_err("ksu419: tracepoint register failed: %d\n", rc);
 		return 0;
 	}
+	ksu419_fd_registered = 1;
 	pr_alert("ksu419: fd install registered\n");
 	return 0;
 }
