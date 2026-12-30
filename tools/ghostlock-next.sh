@@ -20,33 +20,43 @@ if [ -n "$OLD_KPTR" ] && [ -w /proc/sys/kernel/kptr_restrict ]; then
   echo "$OLD_KPTR" > /proc/sys/kernel/kptr_restrict 2>/dev/null
 fi
 echo "[*] kptr_restrict=$OLD_KPTR kln=$KLN"
-if [ -z "$KLN" ]; then
-  echo "[!] kallsyms_lookup_name address not visible even as root"
-  kill "$KLOG_PID" "$SYNC_PID" 2>/dev/null
-  sync
-  exit 1
-fi
 
 SIG=/sys/module/module/parameters/sig_enforce
 if [ -w "$SIG" ]; then
   echo N > "$SIG" 2>/dev/null
 fi
 echo "[*] sig_enforce=$(cat "$SIG" 2>/dev/null || echo unreadable)"
-echo "[*] insmod /data/local/tmp/kernelsu-k419.ko kln=$KLN hide_module=1"
-insmod /data/local/tmp/kernelsu-k419.ko kln="$KLN" hide_module=1
-rc=$?
-echo "[*] insmod rc=$rc"
-echo "[*] dmesg tail after insmod:"
-dmesg 2>/dev/null | tail -60
+
+# hide_module=1 removes /proc/modules entry, so check /sys/module instead.
+if [ -d /sys/module/kernelsu ]; then
+  echo "[*] kernelsu already loaded (initstate=$(cat /sys/module/kernelsu/initstate 2>/dev/null), taint=$(cat /sys/module/kernelsu/taint 2>/dev/null)) -> skipping insmod"
+  rc=0
+else
+  if [ -z "$KLN" ]; then
+    echo "[!] kallsyms_lookup_name address not visible even as root"
+    kill "$KLOG_PID" "$SYNC_PID" 2>/dev/null
+    sync
+    exit 1
+  fi
+  echo "[*] insmod /data/local/tmp/kernelsu-k419.ko kln=$KLN hide_module=1"
+  insmod /data/local/tmp/kernelsu-k419.ko kln="$KLN" hide_module=1
+  rc=$?
+  echo "[*] insmod rc=$rc"
+fi
+
+echo "[*] dmesg tail:"
+dmesg 2>/dev/null | tail -80
 sync
 kill "$KLOG_PID" "$SYNC_PID" 2>/dev/null
 
 {
-  echo "=== INSMOD RESULT rc=$rc $(date) ==="
-  grep -iE 'ksu419|kernelsu|insmod|vermagic|Unknown symbol|panic|oops|Unable to handle|BUG:' "$LIVE" 2>/dev/null | tail -40
+  echo "=== RESULT rc=$rc $(date) ==="
+  echo "--- full dmesg tail ---"
+  dmesg 2>/dev/null | tail -80
+  echo "--- filtered kmsg ---"
+  grep -iE 'ksu419|kernelsu|insmod|vermagic|Unknown symbol|disagrees|invalid module|Required key|panic|oops|Unable to handle|BUG:' "$LIVE" 2>/dev/null | tail -40
 } > /data/local/tmp/ghostlock_insmod.log 2>&1
 sync
-cat /data/local/tmp/ghostlock_insmod.log
 
 sh /data/local/tmp/ksu-setup.sh
 echo "[*] ksu-setup rc=$?"
