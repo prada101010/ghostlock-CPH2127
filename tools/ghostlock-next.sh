@@ -27,6 +27,11 @@ if [ -z "$KLN" ]; then
   exit 1
 fi
 
+SIG=/sys/module/module/parameters/sig_enforce
+if [ -w "$SIG" ]; then
+  echo N > "$SIG" 2>/dev/null
+fi
+echo "[*] sig_enforce=$(cat "$SIG" 2>/dev/null || echo unreadable)"
 echo "[*] insmod /data/local/tmp/kernelsu-k419.ko kln=$KLN hide_module=1"
 insmod /data/local/tmp/kernelsu-k419.ko kln="$KLN" hide_module=1
 rc=$?
