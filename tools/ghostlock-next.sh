@@ -66,3 +66,8 @@ sync
 
 sh /data/local/tmp/ksu-setup.sh
 echo "[*] ksu-setup rc=$?"
+sleep 1
+echo "[*] ksu419 diag:"
+for f in status mgr_uid ev_reboot ev_setuid ev_exec fd_installed fd_skipped ioctl_count ioctl_last_nr ioctl_last_uid ioctl_last_pid grant_ok grant_err; do
+  echo "    $f=$(cat /sys/module/kernelsu/parameters/$f 2>/dev/null)"
+done

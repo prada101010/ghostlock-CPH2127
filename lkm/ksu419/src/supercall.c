@@ -19,7 +19,34 @@ struct ksu419_fd_ctx {
 struct ksu419_install_tw {
 	struct callback_head cb;
 	int __user *outp;
+	bool cloexec;
+	bool check_dup;
 };
+
+/* Runtime diagnostics exposed under /sys/module/kernelsu/parameters/. */
+static unsigned long diag_ev_reboot;
+static unsigned long diag_ev_setuid;
+static unsigned long diag_ev_exec;
+static unsigned long diag_fd_installed;
+static unsigned long diag_fd_skipped;
+static unsigned long diag_ioctl_count;
+static unsigned int diag_ioctl_last_nr;
+static unsigned int diag_ioctl_last_uid;
+static unsigned int diag_ioctl_last_pid;
+static unsigned long diag_grant_ok;
+static unsigned long diag_grant_err;
+
+module_param_named(ev_reboot, diag_ev_reboot, ulong, 0444);
+module_param_named(ev_setuid, diag_ev_setuid, ulong, 0444);
+module_param_named(ev_exec, diag_ev_exec, ulong, 0444);
+module_param_named(fd_installed, diag_fd_installed, ulong, 0444);
+module_param_named(fd_skipped, diag_fd_skipped, ulong, 0444);
+module_param_named(ioctl_count, diag_ioctl_count, ulong, 0444);
+module_param_named(ioctl_last_nr, diag_ioctl_last_nr, uint, 0444);
+module_param_named(ioctl_last_uid, diag_ioctl_last_uid, uint, 0444);
+module_param_named(ioctl_last_pid, diag_ioctl_last_pid, uint, 0444);
+module_param_named(grant_ok, diag_grant_ok, ulong, 0444);
+module_param_named(grant_err, diag_grant_err, ulong, 0444);
 
 static int anon_ksu_release(struct inode *inode, struct file *filp)
 {
@@ -45,17 +72,33 @@ static long anon_ksu_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 	struct app_profile profile;
 	u32 uid = from_kuid_munged(current_user_ns(), current->cred->uid);
 
+	diag_ioctl_count++;
+	diag_ioctl_last_nr = _IOC_NR(cmd);
+	diag_ioctl_last_uid = uid;
+	diag_ioctl_last_pid = current->pid;
+
 	switch (cmd) {
-	case KSU_IOCTL_GRANT_ROOT:
-		if (!ksu419_uid_granted_root(uid))
+	case KSU_IOCTL_GRANT_ROOT: {
+		int ret;
+
+		if (!ksu419_uid_granted_root(uid)) {
+			diag_grant_err++;
 			return -EPERM;
-		return ksu419_grant_root(NULL);
+		}
+		ret = ksu419_grant_root(NULL);
+		if (ret)
+			diag_grant_err++;
+		else
+			diag_grant_ok++;
+		return ret;
+	}
 
 	case KSU_IOCTL_GET_INFO:
 		memset(&info, 0, sizeof(info));
 		info.version = KSU419_VERSION;
 		info.flags = KSU_GET_INFO_FLAG_LKM;
-		if (ksu419_get_manager_appid())
+		if (ksu419_get_manager_appid() &&
+		    uid == ksu419_get_manager_appid())
 			info.flags |= KSU_GET_INFO_FLAG_MANAGER;
 		if (current->pid != 1)
 			info.flags |= KSU_GET_INFO_FLAG_LATE_LOAD;
@@ -231,7 +274,30 @@ static const struct file_operations anon_ksu_fops = {
 	.release = anon_ksu_release,
 };
 
-static int install_ksu_fd(int __user *outp)
+static bool task_has_driver_fd(void)
+{
+	struct files_struct *files = current->files;
+	struct fdtable *fdt;
+	unsigned int i;
+	bool found = false;
+
+	if (!files)
+		return false;
+	spin_lock(&files->file_lock);
+	fdt = files_fdtable(files);
+	for (i = 0; i < fdt->max_fds; i++) {
+		struct file *f = rcu_dereference_raw(fdt->fd[i]);
+
+		if (f && f->f_op == &anon_ksu_fops) {
+			found = true;
+			break;
+		}
+	}
+	spin_unlock(&files->file_lock);
+	return found;
+}
+
+static int install_ksu_fd(bool cloexec)
 {
 	struct ksu419_fd_ctx *ctx;
 	struct file *filp;
@@ -241,7 +307,7 @@ static int install_ksu_fd(int __user *outp)
 	if (!ctx)
 		return -ENOMEM;
 
-	fd = get_unused_fd_flags(O_CLOEXEC);
+	fd = get_unused_fd_flags(cloexec ? O_CLOEXEC : 0);
 	if (fd < 0) {
 		kfree(ctx);
 		return fd;
@@ -261,37 +327,107 @@ static void install_fd_tw_func(struct callback_head *cb)
 {
 	struct ksu419_install_tw *tw =
 		container_of(cb, struct ksu419_install_tw, cb);
-	int fd = install_ksu_fd(tw->outp);
+	int fd;
 
-	if (copy_to_user(tw->outp, &fd, sizeof(fd)))
+	if (tw->check_dup && task_has_driver_fd()) {
+		diag_fd_skipped++;
+		kfree(tw);
+		return;
+	}
+
+	fd = install_ksu_fd(tw->cloexec);
+	if (fd >= 0)
+		diag_fd_installed++;
+	else
+		pr_warn_ratelimited("ksu419: fd install failed: %d\n", fd);
+
+	if (tw->outp && copy_to_user(tw->outp, &fd, sizeof(fd)))
 		pr_alert("ksu419: fd reply copy failed\n");
 	kfree(tw);
+}
+
+static void queue_fd_install(int __user *outp, bool cloexec, bool check_dup)
+{
+	struct ksu419_install_tw *tw;
+
+	if (!ksu419_p_task_work_add)
+		return;
+	tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+	if (!tw)
+		return;
+	tw->outp = outp;
+	tw->cloexec = cloexec;
+	tw->check_dup = check_dup;
+	tw->cb.func = install_fd_tw_func;
+	if (ksu419_p_task_work_add(current, &tw->cb, true))
+		kfree(tw);
 }
 
 /* arm64 pt_regs syscall arguments (x0..x5) */
 #define KSU419_PARM1(r) ((r)->regs[0])
 #define KSU419_PARM2(r) ((r)->regs[1])
+#define KSU419_PARM3(r) ((r)->regs[2])
 #define KSU419_PARM4(r) ((r)->regs[3])
 
 static void ksu419_sys_enter_probe(void *data, struct pt_regs *regs, long id)
 {
-	struct ksu419_install_tw *tw;
+	u32 mgr;
 
-	if (is_compat_task() || !regs || id != __NR_reboot)
-		return;
-	if ((u32)KSU419_PARM1(regs) != KSU419_MAGIC1 ||
-	    (u32)KSU419_PARM2(regs) != KSU419_MAGIC2)
-		return;
-	if (!ksu419_p_task_work_add)
+	if (!regs || is_compat_task())
 		return;
 
-	tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
-	if (!tw)
+	switch (id) {
+	case __NR_reboot:
+		if ((u32)KSU419_PARM1(regs) != KSU419_MAGIC1 ||
+		    (u32)KSU419_PARM2(regs) != KSU419_MAGIC2)
+			return;
+		diag_ev_reboot++;
+		queue_fd_install((int __user *)KSU419_PARM4(regs), true, false);
 		return;
-	tw->outp = (int __user *)KSU419_PARM4(regs);
-	tw->cb.func = install_fd_tw_func;
-	if (ksu419_p_task_work_add(current, &tw->cb, true))
-		kfree(tw);
+
+	case __NR_setresuid:
+		mgr = ksu419_get_manager_appid();
+		if (!mgr ||
+		    ((u32)KSU419_PARM1(regs) != mgr &&
+		     (u32)KSU419_PARM2(regs) != mgr &&
+		     (u32)KSU419_PARM3(regs) != mgr))
+			return;
+		diag_ev_setuid++;
+		queue_fd_install(NULL, false, true);
+		return;
+
+	case __NR_setuid:
+		mgr = ksu419_get_manager_appid();
+		if (!mgr || (u32)KSU419_PARM1(regs) != mgr)
+			return;
+		diag_ev_setuid++;
+		queue_fd_install(NULL, false, true);
+		return;
+
+	case __NR_setreuid:
+		mgr = ksu419_get_manager_appid();
+		if (!mgr ||
+		    ((u32)KSU419_PARM1(regs) != mgr &&
+		     (u32)KSU419_PARM2(regs) != mgr))
+			return;
+		diag_ev_setuid++;
+		queue_fd_install(NULL, false, true);
+		return;
+
+	case __NR_execve:
+	case __NR_execveat:
+		mgr = ksu419_get_manager_appid();
+		if (!mgr)
+			return;
+		if (from_kuid_munged(current_user_ns(), current->cred->uid) != mgr)
+			return;
+		diag_ev_exec++;
+		queue_fd_install(NULL, false, true);
+		return;
+
+	default:
+		return;
+	}
 }
 
 int ksu419_supercall_init(void)
