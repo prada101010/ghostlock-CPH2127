@@ -28,10 +28,11 @@ fi
 echo "[*] sig_enforce=$(cat "$SIG" 2>/dev/null || echo unreadable)"
 
 if [ -d /sys/module/kernelsu ]; then
-  echo "[*] kernelsu already loaded (initstate=$(cat /sys/module/kernelsu/initstate 2>/dev/null)) -> reuse"
-  echo "[*] status: $(cat /data/local/tmp/ksu419_status 2>/dev/null || echo none)"
-  rc=0
-else
+  echo "[*] kernelsu present -> rmmod for fresh build"
+  rmmod kernelsu 2>&1
+  echo "[*] rmmod rc=$?"
+fi
+if [ ! -d /sys/module/kernelsu ]; then
   if [ -z "$KLN" ]; then
     echo "[!] kallsyms_lookup_name address not visible even as root"
     kill "$KLOG_PID" "$SYNC_PID" 2>/dev/null
@@ -42,8 +43,11 @@ else
   insmod /data/local/tmp/kernelsu-k419.ko kln="$KLN" hide_module=0
   rc=$?
   echo "[*] insmod rc=$rc"
-  echo "[*] status: $(cat /data/local/tmp/ksu419_status 2>/dev/null || echo none)"
+else
+  echo "[!] /sys/module/kernelsu still present after rmmod"
+  rc=1
 fi
+echo "[*] status: $(cat /data/local/tmp/ksu419_status 2>/dev/null || echo none)"
 
 echo "[*] dmesg tail:"
 dmesg 2>/dev/null | tail -80

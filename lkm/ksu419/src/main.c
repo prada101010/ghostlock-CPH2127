@@ -33,20 +33,6 @@ static void hide_self(void)
 	pr_alert("ksu419: unlinked from kernel module list\n");
 }
 
-static void restore_self(void)
-{
-	struct list_head *head;
-
-	if (!module_hidden)
-		return;
-	head = (void *)ksu419_kln("modules");
-	mutex_lock(&module_mutex);
-	if (head)
-		list_add_tail(&THIS_MODULE->list, head);
-	module_hidden = false;
-	mutex_unlock(&module_mutex);
-}
-
 static int __init ksu419_init(void)
 {
 	pr_alert("ksu419: SukiSU " KSU419_VERSION_FULL " initializing\n");
@@ -67,7 +53,6 @@ static int __init ksu419_init(void)
 
 static void __exit ksu419_exit(void)
 {
-	restore_self();
 	ksu419_supercall_exit();
 	ksu419_policy_exit();
 	pr_alert("ksu419: unloaded\n");
