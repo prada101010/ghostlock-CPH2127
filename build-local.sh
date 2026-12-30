@@ -5,9 +5,10 @@
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
-NDK=${NDK:-$HOME/Android/Sdk/ndk/30.0.16248370}
+NDK=${NDK:-$(ls -d "$HOME"/Android/Sdk/ndk/* 2>/dev/null | tail -1)}
+[ -n "$NDK" ] || { echo "no NDK found under $HOME/Android/Sdk/ndk" >&2; exit 1; }
 SYS=$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot
-LIB=$NDK/toolchains/llvm/prebuilt/linux-x86_64/lib/clang/21/lib/linux/aarch64
+LIB=$(dirname "$(find "$NDK/toolchains/llvm/prebuilt" -name libunwind.a -path '*/linux/aarch64/*' | head -1)")
 
 [ -d "$SYS" ] || { echo "NDK sysroot not found: $SYS" >&2; exit 1; }
 
