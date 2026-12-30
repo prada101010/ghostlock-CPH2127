@@ -14,6 +14,7 @@
 #include "runtime_struct_offsets.h"
 
 extern void run_root_capture(const char *stage);
+extern void run_next_step_live(void);
 
 /* UMH binary path and arguments */
 #define UMH_BINARY_PATH "/data/local/tmp/a/e"
@@ -343,6 +344,11 @@ void handle_umh_mode(int argc, char **argv) {
   if (setresgid(0, 0, 0) != 0 || setresuid(0, 0, 0) != 0)
     _exit(126);
 
+  /* UMH gave us UID 0: capture diagnostics and run KSU setup before
+   * detaching into the background root shell. */
+  run_root_capture("umh_root");
+  run_next_step_live();
+
   int null_fd = open("/dev/null", O_RDWR);
   if (null_fd >= 0) {
     dup2(null_fd, 0);
@@ -350,9 +356,6 @@ void handle_umh_mode(int argc, char **argv) {
     dup2(null_fd, 2);
     if (null_fd > 2) close(null_fd);
   }
-
-  /* UMH gave us UID 0: capture diagnostics before the root shell step. */
-  run_root_capture("umh_root");
 
   execl("/system/bin/sh", "sh", "/data/local/tmp/.ghostlock_root.sh", NULL);
   _exit(127);

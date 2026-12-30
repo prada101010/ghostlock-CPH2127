@@ -5,7 +5,7 @@ OLD_KPTR=$(cat /proc/sys/kernel/kptr_restrict 2>/dev/null)
 if [ -w /proc/sys/kernel/kptr_restrict ]; then
   echo 0 > /proc/sys/kernel/kptr_restrict 2>/dev/null
 fi
-KLN=$(awk '$2 == "kallsyms_lookup_name" && $1 != "0000000000000000" { print "0x" $1; exit }' /proc/kallsyms)
+KLN=$(awk '$3 == "kallsyms_lookup_name" && $1 != "0000000000000000" { print "0x" $1; exit }' /proc/kallsyms)
 if [ -n "$OLD_KPTR" ] && [ -w /proc/sys/kernel/kptr_restrict ]; then
   echo "$OLD_KPTR" > /proc/sys/kernel/kptr_restrict 2>/dev/null
 fi
