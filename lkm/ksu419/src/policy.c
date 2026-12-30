@@ -1,0 +1,202 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * In-memory SukiSU policy: manager app ID, allow/deny UIDs and app profiles.
+ *
+ * The manager is crowned by package name from /data/system/packages.list at
+ * module init; ksud then installs its own root profile through
+ * KSU_IOCTL_SET_APP_PROFILE. All structures are freed only after
+ * synchronize_rcu(), so no in-flight ioctl can touch released memory.
+ */
+#include "ksu419.h"
+
+LIST_HEAD(ksu419_profiles_head);
+static DEFINE_MUTEX(profiles_lock);
+static u32 manager_appid;
+static int profile_count;
+
+static struct profile_entry *find_profile_locked(const char *key)
+{
+	struct profile_entry *e;
+
+	list_for_each_entry(e, &ksu419_profiles_head, list) {
+		if (!strcmp(e->profile.key, key))
+			return e;
+	}
+	return NULL;
+}
+
+u32 ksu419_get_manager_appid(void)
+{
+	return READ_ONCE(manager_appid);
+}
+
+int ksu419_set_manager_appid(u32 appid)
+{
+	if (appid < 10000)
+		return -EINVAL;
+	WRITE_ONCE(manager_appid, appid);
+	pr_info("ksu419: manager appid=%u\n", appid);
+	return 0;
+}
+
+bool ksu419_uid_granted_root(u32 uid)
+{
+	struct profile_entry *e;
+	bool granted = false;
+
+	if (uid == 0)
+		return true;
+	if (uid == READ_ONCE(manager_appid))
+		return true;
+
+	rcu_read_lock();
+	list_for_each_entry_rcu(e, &ksu419_profiles_head, list) {
+		if (e->profile.allow_su && e->profile.curr_uid == (s32)uid) {
+			granted = true;
+			break;
+		}
+	}
+	rcu_read_unlock();
+	return granted;
+}
+
+bool ksu419_uid_should_umount(u32 uid)
+{
+	return false;
+}
+
+int ksu419_get_app_profile(struct app_profile __user *up)
+{
+	struct app_profile req;
+	struct profile_entry *e;
+	int ret = -ENOENT;
+
+	if (copy_from_user(&req, up, sizeof(req)))
+		return -EFAULT;
+
+	mutex_lock(&profiles_lock);
+	e = find_profile_locked(req.key);
+	if (e) {
+		if (copy_to_user(up, &e->profile, sizeof(e->profile)))
+			ret = -EFAULT;
+		else
+			ret = 0;
+	}
+	mutex_unlock(&profiles_lock);
+	return ret;
+}
+
+int ksu419_set_app_profile(const struct app_profile __user *up)
+{
+	struct app_profile p;
+	struct profile_entry *e;
+	int ret;
+
+	if (copy_from_user(&p, up, sizeof(p)))
+		return -EFAULT;
+	if (p.version != KSU_APP_PROFILE_VER)
+		return -EINVAL;
+	if (p.curr_uid < 10000 && p.curr_uid != 0)
+		return -EINVAL;
+
+	mutex_lock(&profiles_lock);
+	e = find_profile_locked(p.key);
+	if (e) {
+		e->profile = p;
+	} else {
+		if (profile_count >= KSU419_MAX_PROFILES) {
+			mutex_unlock(&profiles_lock);
+			return -ENOSPC;
+		}
+		e = kzalloc(sizeof(*e), GFP_KERNEL);
+		if (!e) {
+			mutex_unlock(&profiles_lock);
+			return -ENOMEM;
+		}
+		e->profile = p;
+		list_add_rcu(&e->list, &ksu419_profiles_head);
+		profile_count++;
+	}
+	if (p.allow_su && p.curr_uid > 0 && !strcmp(p.key, KSU419_PACKAGE))
+		WRITE_ONCE(manager_appid, (u32)p.curr_uid);
+	mutex_unlock(&profiles_lock);
+
+	pr_info("ksu419: profile %s uid=%d allow_su=%d\n", p.key,
+		p.curr_uid, p.allow_su);
+	ret = 0;
+	return ret;
+}
+
+/* Read /data/system/packages.list in chunks; no seq_file or VFS hooks. */
+static int crown_manager(void)
+{
+	struct file *f;
+	char *buf, *cursor;
+	loff_t pos = 0;
+	ssize_t n;
+	char *line, *p;
+	int ret = 0;
+
+	f = filp_open("/data/system/packages.list", O_RDONLY, 0);
+	if (IS_ERR(f))
+		return PTR_ERR(f);
+
+	buf = kmalloc(65536, GFP_KERNEL);
+	if (!buf) {
+		filp_close(f, NULL);
+		return -ENOMEM;
+	}
+
+	n = kernel_read(f, buf, 65535, &pos);
+	if (n <= 0) {
+		ret = (int)n;
+		goto out;
+	}
+	buf[n] = '\0';
+	cursor = buf;
+	while ((line = strsep(&cursor, "\n")) != NULL) {
+		if (!strncmp(line, KSU419_PACKAGE " ", sizeof(KSU419_PACKAGE))) {
+			strsep(&line, " ");
+			p = strsep(&line, " ");
+			if (p) {
+				unsigned long uid;
+				if (kstrtoul(p, 10, &uid) == 0)
+					ksu419_set_manager_appid((u32)uid);
+			}
+			break;
+		}
+	}
+
+out:
+	kfree(buf);
+	filp_close(f, NULL);
+	return ret;
+}
+
+int ksu419_policy_init(void)
+{
+	int rc = crown_manager();
+
+	if (rc && rc != -ENOENT)
+		pr_warn("ksu419: packages.list read failed: %d\n", rc);
+	return 0;
+}
+
+void ksu419_policy_exit(void)
+{
+	struct profile_entry *e, *tmp;
+	LIST_HEAD(to_free);
+
+	mutex_lock(&profiles_lock);
+	list_for_each_entry_safe(e, tmp, &ksu419_profiles_head, list) {
+		list_del_rcu(&e->list);
+		list_add(&e->list, &to_free);
+		profile_count--;
+	}
+	mutex_unlock(&profiles_lock);
+	synchronize_rcu();
+	list_for_each_entry_safe(e, tmp, &to_free, list) {
+		list_del(&e->list);
+		kfree(e);
+	}
+}

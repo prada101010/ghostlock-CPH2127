@@ -1,0 +1,53 @@
+name: Build GhostLock CPH2127
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Android NDK r26d
+        run: |
+          wget -q https://dl.google.com/android/repository/android-ndk-r26d-linux.zip
+          unzip -q android-ndk-r26d-linux.zip
+          echo "NDK_ROOT=$GITHUB_WORKSPACE/android-ndk-r26d" >> "$GITHUB_ENV"
+          "$GITHUB_WORKSPACE/android-ndk-r26d/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version
+
+      - name: Build ghostlock binary
+        run: |
+          make NDK_ROOT="$NDK_ROOT"
+          readelf -h ghostlock | head -12
+          ls -lh ghostlock
+
+      - name: Build clean SukiSU 4.19 module
+        run: |
+          mkdir -p .tmp/ko-inspect/kheaders
+          tar -xJf lkm/kheaders.tar.xz -C .tmp/ko-inspect/kheaders
+          NDK_TOOLS="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CLANG="$NDK_TOOLS/clang" \
+          LLD="$NDK_TOOLS/ld.lld" \
+          OBJCOPY="$NDK_TOOLS/llvm-objcopy" \
+            bash lkm/ksu419/build.sh
+
+      - name: Package artifacts
+        run: |
+          mkdir -p dist
+          cp ghostlock dist/ghostlock
+          cp lkm/ksu419/kernelsu-k419.ko dist/
+          cp tools/ksu-setup.sh tools/run_diag.sh dist/
+          chmod 755 dist/ghostlock dist/ksu-setup.sh dist/run_diag.sh
+          sha256sum dist/*
+          ls -lh dist/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ghostlock-CPH2127
+          path: dist/
+          if-no-files-found: error

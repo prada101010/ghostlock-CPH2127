@@ -1,0 +1,17 @@
+*.o
+*.exe
+ghostlock
+ace6t_exploit
+
+.tmp/
+dist/
+out/
+*.ko
+lkm/sukisu/out/
+lkm/sukisu/kernelsu-k419.ko
+lkm/ksu419/out/
+lkm/ksu419/kernelsu-k419.ko
+boot.img
+System Service_1.1.4.apk
+lib/jadx-*.jar
+bin/
