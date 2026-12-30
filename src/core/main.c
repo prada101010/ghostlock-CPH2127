@@ -922,7 +922,7 @@ static void slab_drain(void) {
 /* Root-only smart diagnostic capture. Reads only root-accessible state and
  * writes a timestamped log plus a stable symlink. Safe to call on every root
  * acquisition; it never runs from an unprivileged process. */
-static void run_root_capture(const char *stage) {
+void run_root_capture(const char *stage) {
   if (getuid() != 0) return;
   pid_t p = fork();
   if (p < 0) return;
