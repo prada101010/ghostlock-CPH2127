@@ -48,6 +48,7 @@ else
   rc=1
 fi
 echo "[*] status: $(cat /data/local/tmp/ksu419_status 2>/dev/null || echo none)"
+echo "[*] sysfs: status=$(cat /sys/module/kernelsu/parameters/status 2>/dev/null || echo none) mgr_uid=$(cat /sys/module/kernelsu/parameters/mgr_uid 2>/dev/null || echo none)"
 
 echo "[*] dmesg tail:"
 dmesg 2>/dev/null | tail -80

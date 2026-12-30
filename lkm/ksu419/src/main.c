@@ -20,6 +20,14 @@ static int hide_module_param = 0;
 module_param_named(hide_module, hide_module_param, int, 0);
 MODULE_PARM_DESC(hide_module, "unlink from /proc/modules, /proc/kallsyms and /sys/module");
 
+/* Readable from /sys/module/kernelsu/parameters/ even if printk is suppressed.
+ * 1 = fd install registered, 2 = tp/task_work unresolved, 3 = tp register failed,
+ * -1 = init never reached the end. */
+static int init_status = -1;
+module_param_named(status, init_status, int, 0444);
+static unsigned int init_manager_uid;
+module_param_named(mgr_uid, init_manager_uid, uint, 0444);
+
 static bool module_hidden;
 
 static void hide_self(void)
@@ -40,14 +48,17 @@ static int __init ksu419_init(void)
 	ksu419_policy_init();
 	ksu419_supercall_init();
 	hide_self();
+	init_manager_uid = ksu419_get_manager_appid();
+	init_status = ksu419_fd_registered ? 1
+		    : (!ksu419_tp_sys_enter || !ksu419_p_task_work_add ? 2 : 3);
 	ksu419_status(
-		"ksu419 ver=%d uapi=%d tp=%lx tw=%lx fd_registered=%d manager=%u hidden=%d\n",
+		"ksu419 ver=%d uapi=%d tp=%lx tw=%lx fd_registered=%d manager=%u hidden=%d status=%d\n",
 		KSU419_VERSION, KERNEL_SU_UAPI_VERSION,
 		(unsigned long)ksu419_tp_sys_enter,
 		(unsigned long)ksu419_p_task_work_add,
-		ksu419_fd_registered, ksu419_get_manager_appid(),
-		(int)module_hidden);
-	pr_alert("ksu419: ready\n");
+		ksu419_fd_registered, init_manager_uid,
+		(int)module_hidden, init_status);
+	pr_alert("ksu419: ready status=%d\n", init_status);
 	return 0;
 }
 
