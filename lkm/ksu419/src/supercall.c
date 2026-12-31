@@ -33,6 +33,13 @@ static unsigned int diag_ioctl_last_uid;
 static unsigned int diag_ioctl_last_pid;
 static unsigned long diag_grant_ok;
 static unsigned long diag_grant_err;
+static unsigned long diag_su_lookup;
+static unsigned long diag_su_exec;
+static unsigned long diag_su_exec_ok;
+static unsigned long diag_su_exec_fail;
+static unsigned long diag_su_grant_err;
+static unsigned int diag_su_last_uid;
+static unsigned int diag_su_last_id;
 
 module_param_named(ev_reboot, diag_ev_reboot, ulong, 0444);
 module_param_named(ev_setuid, diag_ev_setuid, ulong, 0444);
@@ -45,6 +52,13 @@ module_param_named(ioctl_last_uid, diag_ioctl_last_uid, uint, 0444);
 module_param_named(ioctl_last_pid, diag_ioctl_last_pid, uint, 0444);
 module_param_named(grant_ok, diag_grant_ok, ulong, 0444);
 module_param_named(grant_err, diag_grant_err, ulong, 0444);
+module_param_named(su_lookup, diag_su_lookup, ulong, 0444);
+module_param_named(su_exec, diag_su_exec, ulong, 0444);
+module_param_named(su_exec_ok, diag_su_exec_ok, ulong, 0444);
+module_param_named(su_exec_fail, diag_su_exec_fail, ulong, 0444);
+module_param_named(su_grant_err, diag_su_grant_err, ulong, 0444);
+module_param_named(su_last_uid, diag_su_last_uid, uint, 0444);
+module_param_named(su_last_id, diag_su_last_id, uint, 0444);
 
 static int anon_ksu_release(struct inode *inode, struct file *filp)
 {
@@ -279,17 +293,44 @@ static long anon_ksu_ioctl_inner(struct file *filp, unsigned int cmd,
 	}
 }
 
+/* Read-only ioctls polled in hot loops (the manager's DefaultDispatch calls
+ * UID_SHOULD_UMOUNT continuously). Keep them out of the 160-slot trace ring
+ * so grant/profile/su events are not evicted. Counters still record them. */
+static bool ioctl_trace_skip(unsigned int cmd)
+{
+	unsigned int nr = _IOC_NR(cmd);
+
+	return nr == _IOC_NR(KSU_IOCTL_GET_INFO) ||
+	       nr == _IOC_NR(KSU_IOCTL_GET_INFO_LEGACY) ||
+	       nr == _IOC_NR(KSU_IOCTL_CHECK_SAFEMODE) ||
+	       nr == _IOC_NR(KSU_IOCTL_GET_ALLOW_LIST) ||
+	       nr == _IOC_NR(KSU_IOCTL_GET_DENY_LIST) ||
+	       nr == _IOC_NR(KSU_IOCTL_NEW_GET_ALLOW_LIST) ||
+	       nr == _IOC_NR(KSU_IOCTL_NEW_GET_DENY_LIST) ||
+	       nr == _IOC_NR(KSU_IOCTL_UID_GRANTED_ROOT) ||
+	       nr == _IOC_NR(KSU_IOCTL_UID_SHOULD_UMOUNT) ||
+	       nr == _IOC_NR(KSU_IOCTL_GET_MANAGER_APPID) ||
+	       nr == _IOC_NR(KSU_IOCTL_GET_APP_PROFILE) ||
+	       nr == _IOC_NR(KSU_IOCTL_GET_FEATURE) ||
+	       nr == _IOC_NR(KSU_IOCTL_GET_FULL_VERSION) ||
+	       nr == _IOC_NR(KSU_IOCTL_HOOK_TYPE);
+}
+
 static long anon_ksu_ioctl(struct file *filp, unsigned int cmd,
 			   unsigned long arg)
 {
 	u32 uid = from_kuid_munged(current_user_ns(), current->cred->uid);
+	bool trace = !ioctl_trace_skip(cmd);
 	long ret;
 
-	ksu419_trace("ioctl enter nr=%u cmd=%x uid=%u pid=%d comm=%s arg=%lx\n",
-		     _IOC_NR(cmd), cmd, uid, current->pid, current->comm, arg);
+	if (trace)
+		ksu419_trace("ioctl enter nr=%u cmd=%x uid=%u pid=%d comm=%s arg=%lx\n",
+			     _IOC_NR(cmd), cmd, uid, current->pid,
+			     current->comm, arg);
 	ret = anon_ksu_ioctl_inner(filp, cmd, arg);
-	ksu419_trace("ioctl exit nr=%u uid=%u pid=%d ret=%ld\n",
-		     _IOC_NR(cmd), uid, current->pid, ret);
+	if (trace)
+		ksu419_trace("ioctl exit nr=%u uid=%u pid=%d ret=%ld\n",
+			     _IOC_NR(cmd), uid, current->pid, ret);
 	return ret;
 }
 
@@ -437,6 +478,199 @@ static int queue_fd_install(int __user *outp, bool cloexec, bool check_dup)
 #define KSU419_PARM3(r) ((r)->regs[2])
 #define KSU419_PARM4(r) ((r)->regs[3])
 
+/*
+ * sucompat: allowlisted apps (Termux and any manager-granted app) expect
+ * /system/bin/su to exist. The stock OPPO image has no su binary and this
+ * module does not patch the syscall table, so intercept the path at the
+ * sys_enter tracepoint:
+ *   - faccessat/newfstatat/statx see /dev/su (a world-executable copy of
+ *     ksud installed by tools/ksu-setup.sh);
+ *   - execve/execveat of /system/bin/su run /dev/su instead, and a task_work
+ *     callback commits root credentials + installs the driver fd after the
+ *     exec completes but before the new program runs. That deferral keeps
+ *     OPPO's syscall-exit root check from killing the task.
+ *
+ * The tracepoint runs under preempt_disable(), so no faulting/sleeping
+ * helpers, no path lookups and no GFP_KERNEL allocations here. The temporary
+ * path string lives below the caller's user stack pointer; on exec success
+ * the old mm is gone, and on failure the pointer lives in scratch stack space
+ * that the syscall ABI lets the kernel clobber.
+ */
+#define KSU419_SU_PATH "/system/bin/su"
+#define KSU419_SU_REDIRECT "/dev/su"
+
+struct ksu419_su_tw {
+	struct callback_head cb;
+	struct mm_struct *old_mm;
+	u32 uid;
+};
+
+static bool su_uid_allowed(u32 uid)
+{
+	/* uid 0 needs no escalation; avoid touching root/init paths. */
+	return uid != 0 && ksu419_uid_granted_root(uid);
+}
+
+static bool su_user_path_matches(unsigned long ptr)
+{
+	char path[32];
+	unsigned long copied = 0;
+	unsigned long max = sizeof(path) - 1;
+
+	if (!ptr || !current->mm)
+		return false;
+	memset(path, 0, sizeof(path));
+	/* Never let a single copy cross a page boundary: a pathname ending at
+	 * the end of a mapped page would otherwise fail the whole copy. */
+	while (copied < max) {
+		unsigned long page_left =
+			PAGE_SIZE - ((ptr + copied) & (PAGE_SIZE - 1));
+		unsigned long chunk =
+			min_t(unsigned long, max - copied, page_left);
+
+		if (!access_ok(VERIFY_READ,
+			       (const void __user *)(ptr + copied), chunk))
+			return false;
+		if (__copy_from_user_inatomic(path + copied,
+					      (const void __user *)(ptr + copied),
+					      chunk))
+			return false;
+		if (memchr(path + copied, '\0', chunk))
+			break;
+		copied += chunk;
+	}
+	path[sizeof(path) - 1] = '\0';
+	return strcmp(path, KSU419_SU_PATH) == 0;
+}
+
+/* Writes the redirect path below the user stack pointer; no allocation. */
+static const char __user *su_stack_redirect(struct pt_regs *regs)
+{
+	static const char redirect[] = KSU419_SU_REDIRECT;
+	unsigned long len = sizeof(redirect);
+	unsigned long sp, addr;
+
+	if (!regs || !current->mm)
+		return NULL;
+	sp = regs->sp;
+	if (sp < len + 64)
+		return NULL;
+	addr = (sp - len - 16) & ~0xFUL;
+	if (!access_ok(VERIFY_WRITE, (void __user *)addr, len))
+		return NULL;
+	if (__copy_to_user_inatomic((void __user *)addr, redirect, len))
+		return NULL;
+	return (const char __user *)addr;
+}
+
+static void sucompat_lookup(struct pt_regs *regs, long id, unsigned long path)
+{
+	u32 uid = from_kuid_munged(current_user_ns(), current->cred->uid);
+	const char __user *redirect;
+
+	if (!su_uid_allowed(uid))
+		return;
+	if (!su_user_path_matches(path))
+		return;
+	redirect = su_stack_redirect(regs);
+	if (!redirect)
+		return;
+	/* arg1 is dfd for faccessat/newfstatat/statx; arg2 is pathname. */
+	regs->regs[1] = (unsigned long)redirect;
+	diag_su_lookup++;
+	diag_su_last_uid = uid;
+	diag_su_last_id = (u32)id;
+	ksu419_trace("su lookup id=%ld uid=%u pid=%d comm=%s\n",
+		     id, uid, current->pid, current->comm);
+}
+
+static void su_exec_tw_func(struct callback_head *cb)
+{
+	struct ksu419_su_tw *tw =
+		container_of(cb, struct ksu419_su_tw, cb);
+	struct mm_struct *old_mm = tw->old_mm;
+	u32 uid = tw->uid;
+	int fd, ret;
+
+	kfree(tw);
+	if (current->flags & PF_EXITING) {
+		ksu419_trace("su tw skip exiting pid=%d\n", current->pid);
+		return;
+	}
+	if (current->mm == old_mm) {
+		diag_su_exec_fail++;
+		ksu419_trace("su tw exec failed pid=%d uid=%u\n",
+			     current->pid, uid);
+		return;
+	}
+	diag_su_exec_ok++;
+	ksu419_trace("su tw exec ok pid=%d uid=%u comm=%s\n",
+		     current->pid, uid, current->comm);
+	ret = ksu419_grant_root_now(NULL);
+	if (ret) {
+		diag_su_grant_err++;
+		ksu419_trace("su tw grant failed ret=%d pid=%d\n",
+			     ret, current->pid);
+		return;
+	}
+	if (current->files && !task_has_driver_fd()) {
+		fd = install_ksu_fd(false);
+		if (fd >= 0)
+			diag_fd_installed++;
+		ksu419_trace("su tw fd=%d pid=%d\n", fd, current->pid);
+	} else {
+		ksu419_trace("su tw fd skipped existing=%d files=%lx pid=%d\n",
+			     current->files != NULL ? task_has_driver_fd() : 1,
+			     (unsigned long)current->files, current->pid);
+	}
+	pr_info("ksu419: sucompat root committed pid=%d uid=%u ret=%d\n",
+		current->pid, uid, ret);
+}
+
+static void sucompat_exec(struct pt_regs *regs, long id, unsigned long path)
+{
+	u32 uid = from_kuid_munged(current_user_ns(), current->cred->uid);
+	const char __user *redirect;
+	struct ksu419_su_tw *tw;
+	int ret;
+
+	if (!su_uid_allowed(uid))
+		return;
+	if (!su_user_path_matches(path))
+		return;
+	if (!ksu419_p_task_work_add)
+		return;
+	if ((current->flags & PF_EXITING) || !current->files || !current->mm)
+		return;
+	redirect = su_stack_redirect(regs);
+	if (!redirect)
+		return;
+	tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+	if (!tw) {
+		ksu419_trace("su exec tw alloc failed pid=%d\n", current->pid);
+		return;
+	}
+	tw->old_mm = current->mm;
+	tw->uid = uid;
+	tw->cb.func = su_exec_tw_func;
+	ret = ksu419_p_task_work_add(current, &tw->cb, true);
+	if (ret) {
+		ksu419_trace("su exec tw queue failed ret=%d pid=%d\n",
+			     ret, current->pid);
+		kfree(tw);
+		return;
+	}
+	if (id == __NR_execve)
+		regs->regs[0] = (unsigned long)redirect;
+	else
+		regs->regs[1] = (unsigned long)redirect;
+	diag_su_exec++;
+	diag_su_last_uid = uid;
+	diag_su_last_id = (u32)id;
+	ksu419_trace("su exec id=%ld uid=%u pid=%d comm=%s path=%lx\n",
+		     id, uid, current->pid, current->comm, path);
+}
+
 static void ksu419_sys_enter_probe(void *data, struct pt_regs *regs, long id)
 {
 	u32 mgr;
@@ -503,20 +737,34 @@ static void ksu419_sys_enter_probe(void *data, struct pt_regs *regs, long id)
 		queue_fd_install(NULL, false, true);
 		return;
 
-	case __NR_execve:
-	case __NR_execveat:
-		mgr = ksu419_get_manager_appid();
-		if (!mgr)
-			return;
-		if (from_kuid_munged(current_user_ns(), current->cred->uid) != mgr)
-			return;
-		diag_ev_exec++;
-		ksu419_trace("probe exec pid=%d comm=%s id=%ld arg0=%lx arg1=%lx\n",
-			     current->pid, current->comm, id,
-			     (unsigned long)KSU419_PARM1(regs),
-			     (unsigned long)KSU419_PARM2(regs));
-		queue_fd_install(NULL, false, true);
+	case __NR_faccessat:
+	case __NR_newfstatat:
+	case __NR_statx:
+		sucompat_lookup(regs, id, (unsigned long)KSU419_PARM2(regs));
 		return;
+
+	case __NR_execve:
+	case __NR_execveat: {
+		u32 uid = from_kuid_munged(current_user_ns(),
+					   current->cred->uid);
+		unsigned long path = (id == __NR_execve) ?
+			(unsigned long)KSU419_PARM1(regs) :
+			(unsigned long)KSU419_PARM2(regs);
+
+		mgr = ksu419_get_manager_appid();
+		if (mgr && uid == mgr) {
+			diag_ev_exec++;
+			ksu419_trace("probe exec pid=%d comm=%s id=%ld arg0=%lx arg1=%lx\n",
+				     current->pid, current->comm, id,
+				     (unsigned long)KSU419_PARM1(regs),
+				     (unsigned long)KSU419_PARM2(regs));
+			queue_fd_install(NULL, false, true);
+		}
+		/* The manager also needs the sucompat redirect if it invokes
+		 * /system/bin/su instead of its own bundled ksud. */
+		sucompat_exec(regs, id, path);
+		return;
+	}
 
 	default:
 		return;

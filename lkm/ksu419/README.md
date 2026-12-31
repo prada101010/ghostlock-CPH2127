@@ -21,10 +21,13 @@ None of those mechanisms exist here.
 - Only exported symbols from `lkm/kallsyms-ksymtab.txt` plus `kln=`-resolved
   pointers; every pointer is checked for NULL at its call site.
 - No SELinux policy internals: root credentials get the `u:r:ksu:s0` SID (with
-  `u:r:shell:s0` fallback) through exported `security_secctx_to_secid()`.
+  `u:r:system_app:s0` fallback) through exported `security_secctx_to_secid()`.
   Falling back to `u:r:init:s0` is wrong on OPPO: its policy transitions
   `init` to `oppo_shell` on `shell_exec`, and `oppo_shell` cannot find the
-  `package`/`display` services needed by libsu's root service.
+  `package`/`display` services needed by libsu's root service. `system_app`
+  also has `ctl_default_prop:property_service set`, so `ksud` soft-reboot's
+  `stop`/`start` control properties pass the legacy `ctl.<service>` check
+  (the old `shell` fallback was denied there).
 - No `kobject_del()`, no fsnotify marks, no sys_call_table or `.text` patching.
 - fd install uses the `sys_enter` tracepoint (`tracepoint_probe_register_prio`)
   plus `task_work_add()`; if unavailable, fd install is disabled cleanly.
@@ -45,6 +48,15 @@ None of those mechanisms exist here.
   KernelSU's root escape. Without this, root processes spawned from the manager
   inherit the app's zygote filter and die with `SIGSYS` (e.g. `setgid` in
   `RootServerMain`).
+- sucompat is implemented in the same `sys_enter` tracepoint (no syscall-table
+  patch): allowlisted UIDs see `/system/bin/su` as `/dev/su` for
+  `faccessat`/`newfstatat`/`statx`, and `execve`/`execveat` of `/system/bin/su`
+  is redirected to the world-executable `/dev/su` copy of ksud installed by
+  `tools/ksu-setup.sh`. A task_work callback runs after a successful exec,
+  commits root credentials synchronously, clears seccomp and installs the
+  non-CLOEXEC driver fd that `ksud root_shell()` claims. Because the redirect
+  uses a scratch path below the user stack pointer, no caller memory is
+  mutated and the tracepoint never faults or sleeps.
 
 ## Build
 

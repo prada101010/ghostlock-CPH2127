@@ -18,6 +18,45 @@ static DEFINE_MUTEX(profiles_lock);
 static u32 manager_appid;
 static int profile_count;
 
+/* Profile ioctl diagnostics exposed under /sys/module/kernelsu/parameters/. */
+static unsigned long diag_prof_set_calls;
+static unsigned long diag_prof_set_ok;
+static unsigned long diag_prof_set_err;
+static unsigned long diag_prof_get_calls;
+static unsigned long diag_prof_get_err;
+static int diag_prof_count;
+static int diag_prof_set_last_ret;
+static unsigned int diag_prof_set_last_ver;
+static int diag_prof_set_last_uid;
+static int diag_prof_set_last_allow;
+static char diag_prof_set_last_key[64];
+
+module_param_named(prof_set_calls, diag_prof_set_calls, ulong, 0444);
+module_param_named(prof_set_ok, diag_prof_set_ok, ulong, 0444);
+module_param_named(prof_set_err, diag_prof_set_err, ulong, 0444);
+module_param_named(prof_get_calls, diag_prof_get_calls, ulong, 0444);
+module_param_named(prof_get_err, diag_prof_get_err, ulong, 0444);
+module_param_named(prof_count, diag_prof_count, int, 0444);
+module_param_named(prof_set_last_ret, diag_prof_set_last_ret, int, 0444);
+module_param_named(prof_set_last_ver, diag_prof_set_last_ver, uint, 0444);
+module_param_named(prof_set_last_uid, diag_prof_set_last_uid, int, 0444);
+module_param_named(prof_set_last_allow, diag_prof_set_last_allow, int, 0444);
+module_param_string(prof_set_last_key, diag_prof_set_last_key,
+		    sizeof(diag_prof_set_last_key), 0444);
+
+static void record_set_profile_key(const struct app_profile *p)
+{
+	size_t len = strnlen(p->key, sizeof(p->key));
+
+	if (len >= sizeof(diag_prof_set_last_key))
+		len = sizeof(diag_prof_set_last_key) - 1;
+	memcpy(diag_prof_set_last_key, p->key, len);
+	diag_prof_set_last_key[len] = '\0';
+	diag_prof_set_last_ver = p->version;
+	diag_prof_set_last_uid = p->curr_uid;
+	diag_prof_set_last_allow = p->allow_su ? 1 : 0;
+}
+
 static struct profile_entry *find_profile_locked(const char *key)
 {
 	struct profile_entry *e;
@@ -76,8 +115,11 @@ int ksu419_get_app_profile(struct app_profile __user *up)
 	struct profile_entry *e;
 	int ret = -ENOENT;
 
-	if (copy_from_user(&req, up, sizeof(req)))
+	diag_prof_get_calls++;
+	if (copy_from_user(&req, up, sizeof(req))) {
+		diag_prof_get_err++;
 		return -EFAULT;
+	}
 
 	mutex_lock(&profiles_lock);
 	e = find_profile_locked(req.key);
@@ -88,21 +130,31 @@ int ksu419_get_app_profile(struct app_profile __user *up)
 			ret = 0;
 	}
 	mutex_unlock(&profiles_lock);
+	if (ret)
+		diag_prof_get_err++;
 	return ret;
 }
 
 int ksu419_set_app_profile(const struct app_profile __user *up)
 {
-	struct app_profile p;
+	struct app_profile p = {0};
 	struct profile_entry *e;
 	int ret;
 
-	if (copy_from_user(&p, up, sizeof(p)))
-		return -EFAULT;
-	if (p.version != KSU_APP_PROFILE_VER)
-		return -EINVAL;
-	if (p.curr_uid < 10000 && p.curr_uid != 0)
-		return -EINVAL;
+	diag_prof_set_calls++;
+	if (copy_from_user(&p, up, sizeof(p))) {
+		ret = -EFAULT;
+		goto fail;
+	}
+	record_set_profile_key(&p);
+	if (p.version != KSU_APP_PROFILE_VER) {
+		ret = -EINVAL;
+		goto fail;
+	}
+	if (p.curr_uid < 10000 && p.curr_uid != 0) {
+		ret = -EINVAL;
+		goto fail;
+	}
 
 	mutex_lock(&profiles_lock);
 	e = find_profile_locked(p.key);
@@ -111,12 +163,14 @@ int ksu419_set_app_profile(const struct app_profile __user *up)
 	} else {
 		if (profile_count >= KSU419_MAX_PROFILES) {
 			mutex_unlock(&profiles_lock);
-			return -ENOSPC;
+			ret = -ENOSPC;
+			goto fail;
 		}
 		e = kzalloc(sizeof(*e), GFP_KERNEL);
 		if (!e) {
 			mutex_unlock(&profiles_lock);
-			return -ENOMEM;
+			ret = -ENOMEM;
+			goto fail;
 		}
 		e->profile = p;
 		list_add_rcu(&e->list, &ksu419_profiles_head);
@@ -124,13 +178,23 @@ int ksu419_set_app_profile(const struct app_profile __user *up)
 	}
 	if (p.allow_su && p.curr_uid > 0 && !strcmp(p.key, KSU419_PACKAGE))
 		WRITE_ONCE(manager_appid, (u32)p.curr_uid);
+	diag_prof_count = profile_count;
 	mutex_unlock(&profiles_lock);
 
-	ksu419_trace("set_profile key=%.64s uid=%d allow=%d ver=%u\n",
-		     p.key, p.curr_uid, p.allow_su, p.version);
+	diag_prof_set_ok++;
+	diag_prof_set_last_ret = 0;
+	ksu419_trace("set_profile ok key=%.64s uid=%d allow=%d ver=%u total=%d\n",
+		     p.key, p.curr_uid, p.allow_su, p.version, profile_count);
 	pr_info("ksu419: profile %s uid=%d allow_su=%d\n", p.key,
 		p.curr_uid, p.allow_su);
-	ret = 0;
+	return 0;
+
+fail:
+	diag_prof_set_err++;
+	diag_prof_set_last_ret = ret;
+	ksu419_trace("set_profile fail key=%.64s uid=%d allow=%d ver=%u ret=%d\n",
+		     diag_prof_set_last_key, p.curr_uid, p.allow_su,
+		     p.version, ret);
 	return ret;
 }
 
@@ -301,6 +365,7 @@ void ksu419_policy_exit(void)
 		list_add(&e->list, &to_free);
 		profile_count--;
 	}
+	diag_prof_count = profile_count;
 	mutex_unlock(&profiles_lock);
 	synchronize_rcu();
 	list_for_each_entry_safe(e, tmp, &to_free, list) {

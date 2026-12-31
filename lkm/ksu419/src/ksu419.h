@@ -78,6 +78,7 @@ int ksu419_set_manager_appid(u32 appid);
 
 /* cred.c */
 int ksu419_grant_root(const struct root_profile *rp);
+int ksu419_grant_root_now(const struct root_profile *rp);
 
 /* supercall.c */
 int ksu419_supercall_init(void);

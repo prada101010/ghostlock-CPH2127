@@ -55,11 +55,19 @@ fi
 chmod 755 "$KSD"
 ln -sf "$KSD" /data/adb/ksu/bin/ksud
 ln -sf "$KSD" /data/adb/ksu/bin/resetprop
-# Same layout as an on-boot install.  The kernel's sucompat rewrites execve of
-# /system/bin/su (and the faccessat that precedes mksh's PATH search) to
-# /data/adb/ksud, so this symlink is for `ksud su` / direct invocations, not a
-# requirement - and root is only granted to uids the manager allowlists.
+# Same layout as an on-boot install; this symlink is for direct `ksud su` calls.
 ln -sf "$KSD" /data/adb/ksu/bin/su
+# The LKM's sucompat redirects an allowlisted app's lookups and execs of
+# /system/bin/su to /dev/su. /data/adb/ksud is root-only, so the redirect target
+# must be a world-executable copy. ksud still enters root_shell() because the
+# original argv[0] ends in /su. Replace atomically so a running shell does not
+# hit ETXTBSY.
+if cp "$KSD" /dev/su.tmp && chmod 755 /dev/su.tmp && mv -f /dev/su.tmp /dev/su; then
+    say "su redirect: /dev/su installed (uid=$(id -u) mode $(stat -c %a /dev/su 2>/dev/null))"
+else
+    say "installing /dev/su failed"
+    exit 1
+fi
 say "ksud: $("$KSD" --version 2>&1 | head -1)"
 
 # Resolution only works once user 0 has left Direct Boot.  Poll instead of

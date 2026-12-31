@@ -105,9 +105,11 @@ dump_diag() {
   {
     echo "=== diag $stage $(date) uptime=$(cat /proc/uptime 2>/dev/null) ==="
     echo "--- ksu419 params ---"
-    for f in status mgr_uid ev_reboot ev_setuid ev_exec fd_installed fd_skipped ioctl_count ioctl_last_nr ioctl_last_uid ioctl_last_pid grant_ok grant_err; do
+    for f in status mgr_uid ev_reboot ev_setuid ev_exec fd_installed fd_skipped ioctl_count ioctl_last_nr ioctl_last_uid ioctl_last_pid grant_ok grant_err su_lookup su_exec su_exec_ok su_exec_fail su_grant_err su_last_uid su_last_id prof_set_calls prof_set_ok prof_set_err prof_get_calls prof_get_err prof_count prof_set_last_ret prof_set_last_ver prof_set_last_uid prof_set_last_allow; do
       echo "  $f=$(cat /sys/module/kernelsu/parameters/$f 2>/dev/null)"
     done
+    echo "  /dev/su=$(ls -l /dev/su 2>/dev/null || echo missing)"
+    echo "  prof_set_last_key=$(cat /sys/module/kernelsu/parameters/prof_set_last_key 2>/dev/null)"
     echo "--- modules ---"
     grep -E 'kernelsu|ksu' /proc/modules 2>/dev/null || echo "(none)"
     echo "--- filtered kmsg ---"
@@ -188,7 +190,7 @@ mark "[*] ksu-setup rc=$SETUP_RC $(date)"
 dump_diag after_setup
 
 echo "[*] ksu419 diag (after setup):"
-for f in status mgr_uid ev_reboot ev_setuid ev_exec fd_installed fd_skipped ioctl_count ioctl_last_nr ioctl_last_uid ioctl_last_pid grant_ok grant_err; do
+for f in status mgr_uid ev_reboot ev_setuid ev_exec fd_installed fd_skipped ioctl_count ioctl_last_nr ioctl_last_uid ioctl_last_pid grant_ok grant_err su_lookup su_exec su_exec_ok su_exec_fail su_grant_err su_last_uid su_last_id prof_set_calls prof_set_ok prof_set_err prof_get_calls prof_get_err prof_count prof_set_last_ret prof_set_last_ver prof_set_last_uid prof_set_last_allow; do
   echo "    $f=$(cat /sys/module/kernelsu/parameters/$f 2>/dev/null)"
 done
 
@@ -199,7 +201,7 @@ mark "[*] settle done $(date)"
 dump_diag after_settle
 
 echo "[*] ksu419 diag (final):"
-for f in status mgr_uid ev_reboot ev_setuid ev_exec fd_installed fd_skipped ioctl_count ioctl_last_nr ioctl_last_uid ioctl_last_pid grant_ok grant_err; do
+for f in status mgr_uid ev_reboot ev_setuid ev_exec fd_installed fd_skipped ioctl_count ioctl_last_nr ioctl_last_uid ioctl_last_pid grant_ok grant_err su_lookup su_exec su_exec_ok su_exec_fail su_grant_err su_last_uid su_last_id prof_set_calls prof_set_ok prof_set_err prof_get_calls prof_get_err prof_count prof_set_last_ret prof_set_last_ver prof_set_last_uid prof_set_last_allow; do
   echo "    $f=$(cat /sys/module/kernelsu/parameters/$f 2>/dev/null)"
 done
 

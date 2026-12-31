@@ -152,17 +152,23 @@ static void set_selinux_sid(struct cred *cred, const char *domain)
 	ksu419_trace("selinux secctx domain=%s sec=%lx\n", domain,
 		     (unsigned long)cred->security);
 	rc = security_secctx_to_secid(domain, strlen(domain), &sid);
-	if ((rc || !sid) && strcmp(domain, "u:r:shell:s0")) {
+	if ((rc || !sid) && strcmp(domain, "u:r:system_app:s0")) {
 		/*
 		 * Stock policy lacks the ksu domain. Do not fall back to init:
 		 * OPPO policy has type_transition init shell_exec:process
 		 * oppo_shell, and oppo_shell is denied service_manager find for
 		 * package/display, which kills libsu's RootServerMain before it
-		 * can broadcast its binder. shell has no exec transition on
-		 * shell_exec/zygote_exec and can find the system services.
+		 * can broadcast its binder.
+		 *
+		 * Fall back to system_app instead of shell: system_app can
+		 * execute shell_exec/toolbox_exec, find the package/display
+		 * services, and has property_service set on ctl_default_prop.
+		 * shell has no ctl.default allow, so ksud soft-reboot's
+		 * `stop`/`start` (ctl.start/ctl.stop legacy check resolves to
+		 * ctl_default_prop) is denied from a shell root domain.
 		 */
-		domain = "u:r:shell:s0";
-		ksu419_trace("selinux fallback to shell\n");
+		domain = "u:r:system_app:s0";
+		ksu419_trace("selinux fallback to system_app\n");
 		rc = security_secctx_to_secid(domain, strlen(domain), &sid);
 	}
 	if (rc || !sid) {
@@ -176,20 +182,19 @@ static void set_selinux_sid(struct cred *cred, const char *domain)
 	tsec->sid = sid;
 }
 
-int ksu419_grant_root(const struct root_profile *rp)
+static struct cred *ksu419_build_root_cred(const struct root_profile *rp)
 {
 	struct cred *new;
 	struct user_struct *new_user;
 	struct group_info *gi;
 	u32 i, n;
-	int ret;
 
 	ksu419_trace("grant enter pid=%d comm=%s rp=%d\n",
 		     current->pid, current->comm, rp != NULL);
 	new = prepare_creds();
 	if (!new) {
 		ksu419_trace("grant prepare_creds failed\n");
-		return -ENOMEM;
+		return ERR_PTR(-ENOMEM);
 	}
 	ksu419_trace("grant cred new=%lx usage=%d old_uid=%u old_euid=%u\n",
 		     (unsigned long)new, atomic_read(&new->usage),
@@ -247,7 +252,7 @@ int ksu419_grant_root(const struct root_profile *rp)
 		if (!gi) {
 			ksu419_trace("grant abort_creds (empty groups failed)\n");
 			abort_creds(new);
-			return -ENOMEM;
+			return ERR_PTR(-ENOMEM);
 		}
 		set_groups(new, gi);
 		put_group_info(gi);
@@ -273,6 +278,42 @@ int ksu419_grant_root(const struct root_profile *rp)
 
 	set_selinux_sid(new, (rp && rp->selinux_domain[0]) ? rp->selinux_domain
 							  : "u:r:ksu:s0");
+	return new;
+}
+
+/*
+ * Synchronous root commit for callers that are already past OPPO's syscall
+ * exit check, such as the sucompat exec task_work. Callers must not hold
+ * spinlocks and must allow GFP_KERNEL.
+ */
+int ksu419_grant_root_now(const struct root_profile *rp)
+{
+	struct cred *new;
+	struct task_struct *fake = NULL;
+	int ret;
+
+	new = ksu419_build_root_cred(rp);
+	if (IS_ERR(new))
+		return PTR_ERR(new);
+	if (ksu419_p_put_seccomp_filter && current->seccomp.filter)
+		fake = kmalloc(sizeof(*fake), GFP_KERNEL);
+	ret = commit_creds(new);
+	ksu419_disable_seccomp(fake);
+	ksu419_trace("grant now committed ret=%d cred=%lx uid=%u euid=%u\n",
+		     ret, (unsigned long)current->cred,
+		     from_kuid_munged(current_user_ns(), current->cred->uid),
+		     from_kuid_munged(current_user_ns(), current->cred->euid));
+	return ret;
+}
+
+int ksu419_grant_root(const struct root_profile *rp)
+{
+	struct cred *new;
+	int ret;
+
+	new = ksu419_build_root_cred(rp);
+	if (IS_ERR(new))
+		return PTR_ERR(new);
 
 	ksu419_trace("grant prepare done new=%lx usage=%d tw=%lx\n",
 		     (unsigned long)new, atomic_read(&new->usage),
