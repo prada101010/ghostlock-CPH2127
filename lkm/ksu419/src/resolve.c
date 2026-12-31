@@ -17,6 +17,7 @@ module_param_named(kln, ksu419_kln_addr, ulong, 0);
 int (*ksu419_p_task_work_add)(struct task_struct *, struct callback_head *, bool);
 struct user_struct *(*ksu419_p_alloc_uid)(kuid_t);
 void (*ksu419_p_free_uid)(struct user_struct *);
+void (*ksu419_p_put_seccomp_filter)(struct task_struct *);
 struct tracepoint *ksu419_tp_sys_enter;
 unsigned long *ksu419_sys_call_table;
 int (*ksu419_p_set_memory_rw)(unsigned long, int);
@@ -46,16 +47,18 @@ void ksu419_resolve_init(void)
 	RESOLVE(ksu419_p_task_work_add, "task_work_add");
 	RESOLVE(ksu419_p_alloc_uid, "alloc_uid");
 	RESOLVE(ksu419_p_free_uid, "free_uid");
+	RESOLVE(ksu419_p_put_seccomp_filter, "put_seccomp_filter");
 	RESOLVE(ksu419_tp_sys_enter, "__tracepoint_sys_enter");
 	RESOLVE(ksu419_sys_call_table, "sys_call_table");
 	RESOLVE(ksu419_p_set_memory_rw, "set_memory_rw");
 	RESOLVE(ksu419_p_set_memory_ro, "set_memory_ro");
 	RESOLVE(ksu419_p_synchronize_srcu, "synchronize_srcu");
 	RESOLVE(ksu419_tp_srcu, "tracepoint_srcu");
-	ksu419_trace("resolve tw=%lx alloc_uid=%lx free_uid=%lx tp=%lx\n",
+	ksu419_trace("resolve tw=%lx alloc_uid=%lx free_uid=%lx putseccomp=%lx tp=%lx\n",
 		     (unsigned long)ksu419_p_task_work_add,
 		     (unsigned long)ksu419_p_alloc_uid,
 		     (unsigned long)ksu419_p_free_uid,
+		     (unsigned long)ksu419_p_put_seccomp_filter,
 		     (unsigned long)ksu419_tp_sys_enter);
 }
 

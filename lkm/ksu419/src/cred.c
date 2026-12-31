@@ -9,6 +9,9 @@
  * security_secctx_to_secid() and update only the sid field of cred->security.
  */
 #include "ksu419.h"
+#include <linux/seccomp.h>
+#include <linux/sched/signal.h>
+#include <linux/spinlock.h>
 
 /* 4.19 group_info stores kgid_t gid[0] (no nblocks member) */
 #define GROUP_AT(gi, i) ((gi)->gid[(i)])
@@ -26,6 +29,7 @@ struct ksu419_task_security {
 struct ksu419_grant_tw {
 	struct callback_head cb;
 	struct cred *new;
+	struct task_struct *fake;
 };
 
 static unsigned long diag_grant_queued;
@@ -35,6 +39,58 @@ static unsigned long diag_grant_tw_skipped;
 module_param_named(grant_queued, diag_grant_queued, ulong, 0444);
 module_param_named(grant_committed, diag_grant_committed, ulong, 0444);
 module_param_named(grant_tw_skipped, diag_grant_tw_skipped, ulong, 0444);
+
+/*
+ * Root shells spawned by the manager inherit the app's seccomp filter. The
+ * filter blocks setgid etc. and kills RootServerMain with SIGSYS while it is
+ * starting. Clear the filter the same way upstream KernelSU disables seccomp
+ * on root escape: copy current into a throwaway task_struct, detach the
+ * filter under sighand->siglock, then drop the detached reference through
+ * put_seccomp_filter() and free the throwaway task.
+ *
+ * fake is allocated before task_work is queued so this never allocates on the
+ * syscall-return path. If it is unavailable the filter is still detached and
+ * only its last reference is leaked, which is safe and keeps root usable.
+ */
+static void ksu419_disable_seccomp(struct task_struct *fake)
+{
+	unsigned long flags;
+	struct seccomp_filter *old_filter;
+	bool had_seccomp = test_thread_flag(TIF_SECCOMP) ||
+			    current->seccomp.mode != SECCOMP_MODE_DISABLED ||
+			    current->seccomp.filter != NULL;
+
+	if (!had_seccomp) {
+		kfree(fake);
+		return;
+	}
+	if (!current->sighand) {
+		ksu419_trace("disable seccomp no sighand pid=%d\n", current->pid);
+		kfree(fake);
+		return;
+	}
+
+	spin_lock_irqsave(&current->sighand->siglock, flags);
+	clear_thread_flag(TIF_SECCOMP);
+	if (fake)
+		memcpy(fake, current, sizeof(*fake));
+	old_filter = current->seccomp.filter;
+	current->seccomp.mode = SECCOMP_MODE_DISABLED;
+	current->seccomp.filter = NULL;
+	spin_unlock_irqrestore(&current->sighand->siglock, flags);
+
+	if (fake && ksu419_p_put_seccomp_filter) {
+		ksu419_p_put_seccomp_filter(fake);
+		ksu419_trace("disable seccomp freed pid=%d old=%lx\n",
+			     current->pid, (unsigned long)old_filter);
+	} else {
+		ksu419_trace("disable seccomp leaked pid=%d old=%lx fake=%d put=%d\n",
+			     current->pid, (unsigned long)old_filter,
+			     fake != NULL,
+			     ksu419_p_put_seccomp_filter != NULL);
+	}
+	kfree(fake);
+}
 
 /*
  * OPPO's syscall wrapper compares uid/euid/fsuid before and after every
@@ -47,12 +103,14 @@ static void grant_root_tw_func(struct callback_head *cb)
 	struct ksu419_grant_tw *tw =
 		container_of(cb, struct ksu419_grant_tw, cb);
 	struct cred *new = tw->new;
+	struct task_struct *fake = tw->fake;
 	int ret;
 
 	kfree(tw);
 	if (current->flags & PF_EXITING) {
 		diag_grant_tw_skipped++;
 		ksu419_trace("grant tw skip exiting pid=%d\n", current->pid);
+		kfree(fake);
 		abort_creds(new);
 		return;
 	}
@@ -62,6 +120,7 @@ static void grant_root_tw_func(struct callback_head *cb)
 		     ret, (unsigned long)current->cred,
 		     from_kuid_munged(current_user_ns(), current->cred->uid),
 		     from_kuid_munged(current_user_ns(), current->cred->euid));
+	ksu419_disable_seccomp(fake);
 	pr_info("ksu419: GRANT_ROOT committed pid=%d ret=%d\n", current->pid,
 		ret);
 }
@@ -213,25 +272,32 @@ int ksu419_grant_root(const struct root_profile *rp)
 		     (unsigned long)ksu419_p_task_work_add);
 	if (ksu419_p_task_work_add) {
 		struct ksu419_grant_tw *tw;
+		struct task_struct *fake = NULL;
 
+		if (ksu419_p_put_seccomp_filter && current->seccomp.filter)
+			fake = kmalloc(sizeof(*fake), GFP_KERNEL);
 		tw = kzalloc(sizeof(*tw), GFP_KERNEL);
 		if (!tw) {
 			ksu419_trace("grant tw alloc failed\n");
+			kfree(fake);
 			abort_creds(new);
 			return -ENOMEM;
 		}
 		tw->new = new;
+		tw->fake = fake;
 		tw->cb.func = grant_root_tw_func;
 		ret = ksu419_p_task_work_add(current, &tw->cb, true);
 		if (ret) {
 			ksu419_trace("grant tw queue failed ret=%d\n", ret);
 			kfree(tw);
+			kfree(fake);
 			abort_creds(new);
 			return ret;
 		}
 		diag_grant_queued++;
-		ksu419_trace("grant tw queued pid=%d new=%lx\n",
-			     current->pid, (unsigned long)new);
+		ksu419_trace("grant tw queued pid=%d new=%lx seccomp_fake=%lx\n",
+			     current->pid, (unsigned long)new,
+			     (unsigned long)fake);
 		return 0;
 	}
 
@@ -239,6 +305,7 @@ int ksu419_grant_root(const struct root_profile *rp)
 	ksu419_trace("grant direct commit new=%lx usage=%d\n",
 		     (unsigned long)new, atomic_read(&new->usage));
 	ret = commit_creds(new);
+	ksu419_disable_seccomp(NULL);
 	ksu419_trace("grant committed ret=%d cred=%lx uid=%u euid=%u\n",
 		     ret, (unsigned long)current->cred,
 		     from_kuid_munged(current_user_ns(), current->cred->uid),

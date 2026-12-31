@@ -43,6 +43,7 @@ unsigned long ksu419_kln(const char *name);
 extern int (*ksu419_p_task_work_add)(struct task_struct *, struct callback_head *, bool);
 extern struct user_struct *(*ksu419_p_alloc_uid)(kuid_t);
 extern void (*ksu419_p_free_uid)(struct user_struct *);
+extern void (*ksu419_p_put_seccomp_filter)(struct task_struct *);
 extern struct tracepoint *ksu419_tp_sys_enter;
 extern unsigned long *ksu419_sys_call_table;
 extern int (*ksu419_p_set_memory_rw)(unsigned long, int);
