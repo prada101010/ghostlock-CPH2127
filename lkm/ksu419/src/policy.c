@@ -8,6 +8,10 @@
  * synchronize_rcu(), so no in-flight ioctl can touch released memory.
  */
 #include "ksu419.h"
+#include <linux/namei.h>
+#include <linux/path.h>
+#include <linux/stat.h>
+#include <linux/fcntl.h>
 
 LIST_HEAD(ksu419_profiles_head);
 static DEFINE_MUTEX(profiles_lock);
@@ -131,6 +135,52 @@ int ksu419_set_app_profile(const struct app_profile __user *up)
 }
 
 /*
+ * Fallback crown: /data/user/0/<package> is owned by the app UID. This path
+ * does not depend on parsing packages.list and works when file reads from
+ * kernel context return unexpected data.
+ */
+static bool crown_manager_by_data_dir(void)
+{
+	struct path path;
+	struct kstat st;
+	const char *dir = "/data/user/0/" KSU419_PACKAGE;
+	int rc;
+
+	rc = kern_path(dir, LOOKUP_FOLLOW, &path);
+	if (rc) {
+		ksu419_trace("crown fallback kern_path err=%d\n", rc);
+		return false;
+	}
+	rc = vfs_getattr(&path, &st, STATX_BASIC_STATS, AT_STATX_SYNC_AS_STAT);
+	path_put(&path);
+	if (rc) {
+		ksu419_trace("crown fallback vfs_getattr err=%d\n", rc);
+		return false;
+	}
+	if (st.uid.val < 10000) {
+		ksu419_trace("crown fallback uid=%u invalid\n", st.uid.val);
+		return false;
+	}
+	ksu419_set_manager_appid((u32)st.uid.val);
+	return true;
+}
+
+/*
+ * Returns 1 when line is the manager entry with a parsed uid, 0 when the line
+ * is unrelated, -1 when the prefix matched but the uid could not be parsed.
+ */
+static int parse_manager_line(const char *line, unsigned long *uid)
+{
+	size_t off = sizeof(KSU419_PACKAGE);
+
+	if (strncmp(line, KSU419_PACKAGE " ", off))
+		return 0;
+	while (line[off] == ' ' || line[off] == '\t')
+		off++;
+	return kstrtoul(line + off, 10, uid) == 0 ? 1 : -1;
+}
+
+/*
  * Read /data/system/packages.list in small order-0 chunks and pick the manager
  * line. A 64 KiB single allocation (order-4) can fail at insmod time under
  * memory fragmentation, which left manager_appid = 0 and disabled all hooks.
@@ -145,6 +195,8 @@ static int crown_manager(void)
 	ssize_t n;
 	int ret = 0;
 	bool found = false;
+	u64 total = 0;
+	bool logged_first = false;
 
 	f = filp_open("/data/system/packages.list", O_RDONLY, 0);
 	if (IS_ERR(f)) {
@@ -168,8 +220,28 @@ static int crown_manager(void)
 			ksu419_trace("crown read failed err=%zd\n", n);
 			break;
 		}
-		if (n == 0)
+		if (n == 0) {
+			if (linelen) {
+				unsigned long uid;
+				int pr;
+
+				line[linelen] = '\0';
+				pr = parse_manager_line(line, &uid);
+				if (pr > 0) {
+					found = true;
+					ksu419_set_manager_appid((u32)uid);
+				} else if (pr < 0) {
+					ksu419_trace("crown prefix parse failed: %.32s\n",
+						     line);
+				}
+			}
 			break;
+		}
+		if (!logged_first) {
+			logged_first = true;
+			ksu419_trace("crown first n=%zd: %*phN\n", n, 24, buf);
+		}
+		total += n;
 
 		for (i = 0; i < n; i++) {
 			char c = buf[i];
@@ -181,25 +253,29 @@ static int crown_manager(void)
 			}
 			if (linelen) {
 				unsigned long uid;
+				int pr;
 
 				line[linelen] = '\0';
-				if (!strncmp(line, KSU419_PACKAGE " ",
-					     sizeof(KSU419_PACKAGE)) &&
-				    kstrtoul(line + sizeof(KSU419_PACKAGE), 10,
-					     &uid) == 0) {
-					ksu419_set_manager_appid((u32)uid);
+				pr = parse_manager_line(line, &uid);
+				if (pr > 0) {
 					found = true;
+					ksu419_set_manager_appid((u32)uid);
 					goto out;
 				}
+				if (pr < 0)
+					ksu419_trace("crown prefix parse failed: %.32s\n",
+						     line);
 			}
 			linelen = 0;
 		}
 	}
 
 out:
-	if (!found)
-		ksu419_trace("crown: %s not found (err=%d)\n",
-			     KSU419_PACKAGE, ret);
+	if (!found) {
+		ksu419_trace("crown: %s not found (err=%d bytes=%llu)\n",
+			     KSU419_PACKAGE, ret, total);
+		found = crown_manager_by_data_dir();
+	}
 	kfree(buf);
 	filp_close(f, NULL);
 	return ret;
