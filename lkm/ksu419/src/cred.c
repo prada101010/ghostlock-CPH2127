@@ -23,6 +23,49 @@ struct ksu419_task_security {
 	u32 sockcreate_sid;
 };
 
+struct ksu419_grant_tw {
+	struct callback_head cb;
+	struct cred *new;
+};
+
+static unsigned long diag_grant_queued;
+static unsigned long diag_grant_committed;
+static unsigned long diag_grant_tw_skipped;
+
+module_param_named(grant_queued, diag_grant_queued, ulong, 0444);
+module_param_named(grant_committed, diag_grant_committed, ulong, 0444);
+module_param_named(grant_tw_skipped, diag_grant_tw_skipped, ulong, 0444);
+
+/*
+ * OPPO's syscall wrapper compares uid/euid/fsuid before and after every
+ * non-set*id syscall and kills the caller (plus sends KEVENT_ROOT_EVENT to
+ * ColorOS) when a process gains root inside an ioctl. Committing the cred in
+ * task_work runs on return to user mode, after that syscall-exit check.
+ */
+static void grant_root_tw_func(struct callback_head *cb)
+{
+	struct ksu419_grant_tw *tw =
+		container_of(cb, struct ksu419_grant_tw, cb);
+	struct cred *new = tw->new;
+	int ret;
+
+	kfree(tw);
+	if (current->flags & PF_EXITING) {
+		diag_grant_tw_skipped++;
+		ksu419_trace("grant tw skip exiting pid=%d\n", current->pid);
+		abort_creds(new);
+		return;
+	}
+	ret = commit_creds(new);
+	diag_grant_committed++;
+	ksu419_trace("grant tw committed ret=%d cred=%lx uid=%u euid=%u\n",
+		     ret, (unsigned long)current->cred,
+		     from_kuid_munged(current_user_ns(), current->cred->uid),
+		     from_kuid_munged(current_user_ns(), current->cred->euid));
+	pr_info("ksu419: GRANT_ROOT committed pid=%d ret=%d\n", current->pid,
+		ret);
+}
+
 static kernel_cap_t cap_from_u64(u64 mask)
 {
 	kernel_cap_t c;
@@ -165,7 +208,35 @@ int ksu419_grant_root(const struct root_profile *rp)
 	set_selinux_sid(new, (rp && rp->selinux_domain[0]) ? rp->selinux_domain
 							  : "u:r:ksu:s0");
 
-	ksu419_trace("grant commit new=%lx usage=%d\n",
+	ksu419_trace("grant prepare done new=%lx usage=%d tw=%lx\n",
+		     (unsigned long)new, atomic_read(&new->usage),
+		     (unsigned long)ksu419_p_task_work_add);
+	if (ksu419_p_task_work_add) {
+		struct ksu419_grant_tw *tw;
+
+		tw = kzalloc(sizeof(*tw), GFP_KERNEL);
+		if (!tw) {
+			ksu419_trace("grant tw alloc failed\n");
+			abort_creds(new);
+			return -ENOMEM;
+		}
+		tw->new = new;
+		tw->cb.func = grant_root_tw_func;
+		ret = ksu419_p_task_work_add(current, &tw->cb, true);
+		if (ret) {
+			ksu419_trace("grant tw queue failed ret=%d\n", ret);
+			kfree(tw);
+			abort_creds(new);
+			return ret;
+		}
+		diag_grant_queued++;
+		ksu419_trace("grant tw queued pid=%d new=%lx\n",
+			     current->pid, (unsigned long)new);
+		return 0;
+	}
+
+	/* Fallback when task_work_add is unavailable (triggers OPPO check). */
+	ksu419_trace("grant direct commit new=%lx usage=%d\n",
 		     (unsigned long)new, atomic_read(&new->usage));
 	ret = commit_creds(new);
 	ksu419_trace("grant committed ret=%d cred=%lx uid=%u euid=%u\n",

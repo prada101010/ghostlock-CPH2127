@@ -32,6 +32,11 @@ None of those mechanisms exist here.
 - Manager appid is read from `/data/system/packages.list` for
   `com.sukisu.nova`; `ksud` installs its own root profile via
   `KSU_IOCTL_SET_APP_PROFILE`.
+- `GRANT_ROOT` prepares the new credentials in the ioctl handler but commits
+  them from task_work on return to user mode. OPPO's syscall wrapper compares
+  uid/euid/fsuid before and after every non-set*id syscall and kills the caller
+  when they change, so deferring `commit_creds()` past that check avoids both
+  the kill and the ColorOS anti-root event.
 
 ## Build
 
@@ -42,7 +47,7 @@ bash build.sh
 
 Produces `kernelsu-k419.ko` and runs `check-exports.sh` offline against the
 device's `__ksymtab_*` dump. Verified locally with clang 21 / ld.lld 21:
-all 45 undefined symbols resolve against the 11,770 device exports.
+all undefined symbols resolve against the 11,770 device exports.
 
 ## Load
 
@@ -69,7 +74,21 @@ Decompiled with jadx and resources parsed from `resources.arsc`:
   - `antiroot_force_reboot_prompt`: "A malicious app attempted to damage your phone system. We have stopped the app from doing this. For security purposes, your phone will restart in 15 seconds."
   - `antiroot_reboot_now`: "Restart now", `antiroot_neutral_choice`: "Got it"
 - The APK contains no root scanner; the detector is the system-security side
-  calling `displayDialog(uid)`. `oplus_kevent` strings in `boot.img`'s kernel
-  are a netlink event interface (`oplus_kevent_fb`), not a root check.
+  calling `displayDialog(uid)`.
 
-Runtime behavior on the phone is unverified: no adb/root access was used.
+Runtime dmesg on the phone showed the actual detector is a hidden kernel
+syscall wrapper called from `el0_svc_common` (`0x27668` in `boot.img`):
+
+- It snapshots `cred->uid/euid/fsuid` before the syscall, calls the syscall
+  handler, then re-reads them afterwards. For syscalls outside the set*id
+  range, a changed uid/euid/fsuid while the old uid was non-zero triggers
+  `0x26fc8`: it logs `oplus_root_check_succ,payload:...` (including
+  `sys_call_number@@29` for `ioctl`) and sends `KEVENT_ROOT_EVENT` through
+  `kevent_send_to_user()`. Then `0x27218` logs
+  `[OPLUS_ROOT_CHECK]:Kill the process of escalation...` and calls
+  `do_group_exit(9)`.
+- `oplus_kevent` receives the event and calls binder `anti_root_dialog` ->
+  `IAntiRootDialog.a(uid)` -> the "Security warning" dialog.
+- Killing ksud right after `GRANT_ROOT` also caused the SukiSU
+  "Failed to grant Root!" home warning, because ksud never got to exec its
+  root shell. Deferring `commit_creds()` to task_work fixes both symptoms.
