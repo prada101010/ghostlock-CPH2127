@@ -52,6 +52,11 @@ void ksu419_resolve_init(void)
 	RESOLVE(ksu419_p_set_memory_ro, "set_memory_ro");
 	RESOLVE(ksu419_p_synchronize_srcu, "synchronize_srcu");
 	RESOLVE(ksu419_tp_srcu, "tracepoint_srcu");
+	ksu419_trace("resolve tw=%lx alloc_uid=%lx free_uid=%lx tp=%lx\n",
+		     (unsigned long)ksu419_p_task_work_add,
+		     (unsigned long)ksu419_p_alloc_uid,
+		     (unsigned long)ksu419_p_free_uid,
+		     (unsigned long)ksu419_tp_sys_enter);
 }
 
 /* Write a small human-readable status file so init state is visible even on

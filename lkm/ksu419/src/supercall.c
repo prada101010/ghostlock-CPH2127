@@ -9,12 +9,10 @@
  */
 #include "ksu419.h"
 #include <linux/compat.h>
+#include <linux/irqflags.h>
+#include <linux/preempt.h>
 
 int ksu419_fd_registered;
-
-struct ksu419_fd_ctx {
-	unsigned int flags;
-};
 
 struct ksu419_install_tw {
 	struct callback_head cb;
@@ -50,11 +48,13 @@ module_param_named(grant_err, diag_grant_err, ulong, 0444);
 
 static int anon_ksu_release(struct inode *inode, struct file *filp)
 {
-	kfree(filp->private_data);
+	/* No heap state is attached to the anon inode; the priv argument is
+	 * NULL, so there is nothing to free here. */
 	return 0;
 }
 
-static long anon_ksu_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+static long anon_ksu_ioctl_inner(struct file *filp, unsigned int cmd,
+				 unsigned long arg)
 {
 	void __user *up = (void __user *)arg;
 	struct ksu_get_info_cmd info;
@@ -83,13 +83,19 @@ static long anon_ksu_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 
 		if (!ksu419_uid_granted_root(uid)) {
 			diag_grant_err++;
+			ksu419_trace("GRANT_ROOT denied uid=%u pid=%d\n",
+				     uid, current->pid);
 			pr_info("ksu419: GRANT_ROOT denied uid=%u pid=%d\n",
 				uid, current->pid);
 			return -EPERM;
 		}
+		ksu419_trace("GRANT_ROOT enter uid=%u pid=%d comm=%s\n",
+			     uid, current->pid, current->comm);
 		pr_info("ksu419: GRANT_ROOT enter uid=%u pid=%d\n",
 			uid, current->pid);
 		ret = ksu419_grant_root(NULL);
+		ksu419_trace("GRANT_ROOT ret=%d uid=%u pid=%d\n",
+			     ret, uid, current->pid);
 		pr_info("ksu419: GRANT_ROOT ret=%d uid=%u pid=%d\n",
 			ret, uid, current->pid);
 		if (ret)
@@ -273,6 +279,20 @@ static long anon_ksu_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 	}
 }
 
+static long anon_ksu_ioctl(struct file *filp, unsigned int cmd,
+			   unsigned long arg)
+{
+	u32 uid = from_kuid_munged(current_user_ns(), current->cred->uid);
+	long ret;
+
+	ksu419_trace("ioctl enter nr=%u cmd=%x uid=%u pid=%d comm=%s arg=%lx\n",
+		     _IOC_NR(cmd), cmd, uid, current->pid, current->comm, arg);
+	ret = anon_ksu_ioctl_inner(filp, cmd, arg);
+	ksu419_trace("ioctl exit nr=%u uid=%u pid=%d ret=%ld\n",
+		     _IOC_NR(cmd), uid, current->pid, ret);
+	return ret;
+}
+
 static const struct file_operations anon_ksu_fops = {
 	.owner = THIS_MODULE,
 	.unlocked_ioctl = anon_ksu_ioctl,
@@ -305,24 +325,17 @@ static bool task_has_driver_fd(void)
 
 static int install_ksu_fd(bool cloexec)
 {
-	struct ksu419_fd_ctx *ctx;
 	struct file *filp;
 	int fd;
 
-	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
-	if (!ctx)
-		return -ENOMEM;
-
 	fd = get_unused_fd_flags(cloexec ? O_CLOEXEC : 0);
-	if (fd < 0) {
-		kfree(ctx);
+	if (fd < 0)
 		return fd;
-	}
 
-	filp = anon_inode_getfile("[ksu_driver]", &anon_ksu_fops, ctx, O_RDWR);
+	filp = anon_inode_getfile("[ksu_driver]", &anon_ksu_fops, NULL,
+				  O_RDWR);
 	if (IS_ERR(filp)) {
 		put_unused_fd(fd);
-		kfree(ctx);
 		return PTR_ERR(filp);
 	}
 	fd_install(fd, filp);
@@ -334,22 +347,35 @@ static void install_fd_tw_func(struct callback_head *cb)
 	struct ksu419_install_tw *tw =
 		container_of(cb, struct ksu419_install_tw, cb);
 	int fd = -1;
+	int reply = 0;
+
+	ksu419_trace("tw enter pid=%d comm=%s exiting=%d files=%lx irqs=%d pc=%x cloexec=%d dup=%d outp=%lx\n",
+		     current->pid, current->comm,
+		     !!(current->flags & PF_EXITING),
+		     (unsigned long)current->files,
+		     irqs_disabled(), preempt_count(),
+		     tw->cloexec, tw->check_dup,
+		     (unsigned long)tw->outp);
 
 	/* do_exit() runs exit_files() before exit_task_work(), so a task that
 	 * exits with this callback still queued has current->files == NULL.
 	 * Calling get_unused_fd_flags() in that state would dereference NULL. */
 	if ((current->flags & PF_EXITING) || !current->files) {
 		diag_fd_skipped++;
+		ksu419_trace("tw skip exiting pid=%d files=%lx\n",
+			     current->pid, (unsigned long)current->files);
 		pr_info("ksu419: fd install skipped on exiting task pid=%d\n",
 			current->pid);
 		if (tw->outp)
-			copy_to_user(tw->outp, &fd, sizeof(fd));
+			reply = copy_to_user(tw->outp, &fd, sizeof(fd));
+		ksu419_trace("tw skip exiting reply=%d\n", reply);
 		kfree(tw);
 		return;
 	}
 
 	if (tw->check_dup && task_has_driver_fd()) {
 		diag_fd_skipped++;
+		ksu419_trace("tw skip dup pid=%d\n", current->pid);
 		kfree(tw);
 		return;
 	}
@@ -360,28 +386,49 @@ static void install_fd_tw_func(struct callback_head *cb)
 	else
 		pr_warn_ratelimited("ksu419: fd install failed: %d\n", fd);
 
-	if (tw->outp && copy_to_user(tw->outp, &fd, sizeof(fd)))
-		pr_alert("ksu419: fd reply copy failed\n");
+	if (tw->outp) {
+		reply = copy_to_user(tw->outp, &fd, sizeof(fd));
+		if (reply)
+			pr_alert("ksu419: fd reply copy failed\n");
+	}
+	ksu419_trace("tw done pid=%d fd=%d reply=%d installed=%lu skipped=%lu\n",
+		     current->pid, fd, reply, diag_fd_installed,
+		     diag_fd_skipped);
 	kfree(tw);
 }
 
-static void queue_fd_install(int __user *outp, bool cloexec, bool check_dup)
+static int queue_fd_install(int __user *outp, bool cloexec, bool check_dup)
 {
 	struct ksu419_install_tw *tw;
+	int ret;
 
-	if (!ksu419_p_task_work_add)
-		return;
-	if ((current->flags & PF_EXITING) || !current->files)
-		return;
+	if (!ksu419_p_task_work_add) {
+		ksu419_trace("queue skip pid=%d no task_work_add\n",
+			     current->pid);
+		return -ENOSYS;
+	}
+	if ((current->flags & PF_EXITING) || !current->files) {
+		ksu419_trace("queue skip pid=%d exiting=%d files=%lx\n",
+			     current->pid,
+			     !!(current->flags & PF_EXITING),
+			     (unsigned long)current->files);
+		return -EINVAL;
+	}
 	tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
-	if (!tw)
-		return;
+	if (!tw) {
+		ksu419_trace("queue fail pid=%d ENOMEM\n", current->pid);
+		return -ENOMEM;
+	}
 	tw->outp = outp;
 	tw->cloexec = cloexec;
 	tw->check_dup = check_dup;
 	tw->cb.func = install_fd_tw_func;
-	if (ksu419_p_task_work_add(current, &tw->cb, true))
+	ret = ksu419_p_task_work_add(current, &tw->cb, true);
+	if (ret)
 		kfree(tw);
+	ksu419_trace("queue pid=%d comm=%s ret=%d cloexec=%d dup=%d\n",
+		     current->pid, current->comm, ret, cloexec, check_dup);
+	return ret;
 }
 
 /* arm64 pt_regs syscall arguments (x0..x5) */
@@ -403,6 +450,9 @@ static void ksu419_sys_enter_probe(void *data, struct pt_regs *regs, long id)
 		    (u32)KSU419_PARM2(regs) != KSU419_MAGIC2)
 			return;
 		diag_ev_reboot++;
+		ksu419_trace("probe reboot pid=%d comm=%s outp=%lx\n",
+			     current->pid, current->comm,
+			     (unsigned long)KSU419_PARM4(regs));
 		queue_fd_install((int __user *)KSU419_PARM4(regs), true, false);
 		return;
 
@@ -414,6 +464,13 @@ static void ksu419_sys_enter_probe(void *data, struct pt_regs *regs, long id)
 		     (u32)KSU419_PARM3(regs) != mgr))
 			return;
 		diag_ev_setuid++;
+		ksu419_trace("probe setresuid pid=%d comm=%s args=%x/%x/%x uid=%u\n",
+			     current->pid, current->comm,
+			     (u32)KSU419_PARM1(regs),
+			     (u32)KSU419_PARM2(regs),
+			     (u32)KSU419_PARM3(regs),
+			     from_kuid_munged(current_user_ns(),
+					      current->cred->uid));
 		queue_fd_install(NULL, false, true);
 		return;
 
@@ -422,6 +479,11 @@ static void ksu419_sys_enter_probe(void *data, struct pt_regs *regs, long id)
 		if (!mgr || (u32)KSU419_PARM1(regs) != mgr)
 			return;
 		diag_ev_setuid++;
+		ksu419_trace("probe setuid pid=%d comm=%s arg=%x uid=%u\n",
+			     current->pid, current->comm,
+			     (u32)KSU419_PARM1(regs),
+			     from_kuid_munged(current_user_ns(),
+					      current->cred->uid));
 		queue_fd_install(NULL, false, true);
 		return;
 
@@ -432,6 +494,12 @@ static void ksu419_sys_enter_probe(void *data, struct pt_regs *regs, long id)
 		     (u32)KSU419_PARM2(regs) != mgr))
 			return;
 		diag_ev_setuid++;
+		ksu419_trace("probe setreuid pid=%d comm=%s args=%x/%x uid=%u\n",
+			     current->pid, current->comm,
+			     (u32)KSU419_PARM1(regs),
+			     (u32)KSU419_PARM2(regs),
+			     from_kuid_munged(current_user_ns(),
+					      current->cred->uid));
 		queue_fd_install(NULL, false, true);
 		return;
 
@@ -443,6 +511,10 @@ static void ksu419_sys_enter_probe(void *data, struct pt_regs *regs, long id)
 		if (from_kuid_munged(current_user_ns(), current->cred->uid) != mgr)
 			return;
 		diag_ev_exec++;
+		ksu419_trace("probe exec pid=%d comm=%s id=%ld arg0=%lx arg1=%lx\n",
+			     current->pid, current->comm, id,
+			     (unsigned long)KSU419_PARM1(regs),
+			     (unsigned long)KSU419_PARM2(regs));
 		queue_fd_install(NULL, false, true);
 		return;
 

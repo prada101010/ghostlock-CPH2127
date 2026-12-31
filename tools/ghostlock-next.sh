@@ -6,10 +6,13 @@ TMP=/data/local/tmp
 LIVE=$TMP/ghostlock_insmod_live.log
 NEXTLOG=$TMP/ghostlock_next.log
 PREV=$TMP/ramoops_prev.txt
+TRACE=$TMP/ksu419_trace.txt
+TRACEPREV=$TMP/ksu419_trace_prev.txt
+ROOTDIAG=$TMP/ksu419_rootdiag.txt
 DIAG=$TMP/ksu419_diag.txt
 
-# First thing: preserve the previous boot's pstore console trace (the panic
-# backtrace) before loading anything new.
+# First thing: preserve the previous boot's pstore console trace and the
+# previous kernel-panic trace file before loading anything new.
 {
   echo "=== previous-boot pstore $(date) uptime=$(cat /proc/uptime 2>/dev/null) ==="
   ls -la /sys/fs/pstore 2>&1
@@ -23,8 +26,58 @@ DIAG=$TMP/ksu419_diag.txt
     cat /proc/last_kmsg 2>&1
   fi
 } > "$PREV" 2>&1
+if [ -s "$TRACE" ]; then
+  cp "$TRACE" "$TRACEPREV" 2>/dev/null
+fi
 sync
 echo "[*] previous pstore saved: $PREV ($(wc -c < "$PREV" 2>/dev/null) bytes)"
+echo "[*] previous ksu419 trace saved: $TRACEPREV ($(wc -c < "$TRACEPREV" 2>/dev/null) bytes)"
+
+# Root-only preflight: panic/pstore/ramoops configuration and crash leftovers.
+{
+  echo "=== root preflight $(date) uptime=$(cat /proc/uptime 2>/dev/null) ==="
+  echo "--- cmdline ---"
+  cat /proc/cmdline 2>&1
+  echo "--- panic sysctls ---"
+  for f in panic panic_on_oops panic_on_warn panic_on_rcu_stall panic_print dmesg_restrict kptr_restrict; do
+    printf '%s=' "/proc/sys/kernel/$f"
+    cat "/proc/sys/kernel/$f" 2>&1
+  done
+  echo "--- ramoops params ---"
+  for f in /sys/module/ramoops/parameters/*; do
+    [ -e "$f" ] || continue
+    printf '%s=' "$(basename "$f")"
+    cat "$f" 2>&1
+  done
+  echo "--- device-tree ramoops ---"
+  for d in /proc/device-tree/reserved-memory/ramoops*; do
+    [ -d "$d" ] || continue
+    echo "NODE $d"
+    for f in "$d"/*; do
+      printf '  %s=' "$(basename "$f")"
+      od -An -tx1 "$f" 2>&1 | tr -d '\n'
+      echo
+    done
+  done
+  echo "--- pstore now ---"
+  ls -la /sys/fs/pstore 2>&1
+  echo "--- last_kmsg ---"
+  ls -la /proc/last_kmsg 2>&1
+  [ -r /proc/last_kmsg ] && head -c 8192 /proc/last_kmsg 2>&1
+  echo "--- dmesg ramoops/pstore/panic ---"
+  dmesg 2>/dev/null | grep -iE 'ramoops|pstore|panic|kmsg_dump|watchdog|slub|BUG:' | tail -100
+  echo "--- dropbox recent ---"
+  ls -lat /data/system/dropbox 2>&1 | head -80
+  echo "--- previous trace file ---"
+  [ -f "$TRACEPREV" ] && cat "$TRACEPREV" 2>&1
+  echo "--- ksu dirs ---"
+  ls -la /data/adb 2>&1
+  ls -la /data/adb/ksu 2>&1
+  find /data/adb/ksu -maxdepth 3 -type f 2>/dev/null | head -60
+} > "$ROOTDIAG" 2>&1
+chmod 666 "$ROOTDIAG" 2>/dev/null
+sync
+echo "[*] root preflight saved: $ROOTDIAG ($(wc -c < "$ROOTDIAG" 2>/dev/null) bytes)"
 
 : > "$NEXTLOG"
 : > "$DIAG"
@@ -59,6 +112,13 @@ dump_diag() {
     grep -E 'kernelsu|ksu' /proc/modules 2>/dev/null || echo "(none)"
     echo "--- filtered kmsg ---"
     grep -iE 'ksu419|kernelsu|ghostlock:|panic|Oops|Unable to handle|BUG:|Call trace|Internal error' "$LIVE" 2>/dev/null | tail -120
+    echo "--- ksu419 trace (runtime dump) ---"
+    if [ -w /sys/module/kernelsu/parameters/dump_trace ]; then
+      echo 1 > /sys/module/kernelsu/parameters/dump_trace 2>/dev/null
+      tail -200 "$TRACE" 2>/dev/null
+    else
+      echo "(dump_trace param not present)"
+    fi
   } >> "$DIAG" 2>&1
   sync
 }
@@ -146,7 +206,7 @@ done
 logcat -d -v time -t 1000 2>/dev/null | grep -iE 'sukisu|kernelsu|ksu|KsuCli|ksud|driver fd|grant_root|Magica|Natives' | tail -250 > /data/local/tmp/ghostlock_logcat.txt 2>&1
 sync
 cat "$DIAG" >> "$NEXTLOG" 2>/dev/null
-mark "[*] saved: $LIVE $NEXTLOG $DIAG $PREV /data/local/tmp/ghostlock_logcat.txt"
+mark "[*] saved: $LIVE $NEXTLOG $DIAG $PREV $ROOTDIAG $TRACE $TRACEPREV /data/local/tmp/ghostlock_logcat.txt"
 kmark "next.sh done"
 
 kill "$KLOG_PID" "$SYNC_PID" 2>/dev/null

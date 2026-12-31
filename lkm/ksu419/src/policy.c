@@ -35,6 +35,7 @@ int ksu419_set_manager_appid(u32 appid)
 	if (appid < 10000)
 		return -EINVAL;
 	WRITE_ONCE(manager_appid, appid);
+	ksu419_trace("manager appid=%u\n", appid);
 	pr_info("ksu419: manager appid=%u\n", appid);
 	return 0;
 }
@@ -121,6 +122,8 @@ int ksu419_set_app_profile(const struct app_profile __user *up)
 		WRITE_ONCE(manager_appid, (u32)p.curr_uid);
 	mutex_unlock(&profiles_lock);
 
+	ksu419_trace("set_profile key=%.64s uid=%d allow=%d ver=%u\n",
+		     p.key, p.curr_uid, p.allow_su, p.version);
 	pr_info("ksu419: profile %s uid=%d allow_su=%d\n", p.key,
 		p.curr_uid, p.allow_su);
 	ret = 0;

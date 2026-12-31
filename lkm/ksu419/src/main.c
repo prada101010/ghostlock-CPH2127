@@ -45,8 +45,13 @@ static int __init ksu419_init(void)
 {
 	pr_alert("ksu419: SukiSU " KSU419_VERSION_FULL " initializing\n");
 	ksu419_resolve_init();
+	ksu419_trace_init();
+	ksu419_trace("init enter\n");
 	ksu419_policy_init();
+	ksu419_trace("init policy done mgr=%u\n", ksu419_get_manager_appid());
 	ksu419_supercall_init();
+	ksu419_trace("init supercall done fd_registered=%d\n",
+		     ksu419_fd_registered);
 	hide_self();
 	init_manager_uid = ksu419_get_manager_appid();
 	init_status = ksu419_fd_registered ? 1
@@ -58,6 +63,8 @@ static int __init ksu419_init(void)
 		(unsigned long)ksu419_p_task_work_add,
 		ksu419_fd_registered, init_manager_uid,
 		(int)module_hidden, init_status);
+	ksu419_trace("init done status=%d mgr=%u\n", init_status,
+		     init_manager_uid);
 	pr_alert("ksu419: ready status=%d\n", init_status);
 	return 0;
 }
@@ -66,6 +73,8 @@ static void __exit ksu419_exit(void)
 {
 	ksu419_supercall_exit();
 	ksu419_policy_exit();
+	ksu419_trace("exit\n");
+	ksu419_trace_exit();
 	pr_alert("ksu419: unloaded\n");
 }
 

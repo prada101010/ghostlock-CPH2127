@@ -55,6 +55,11 @@ void ksu419_resolve_init(void);
 void ksu419_status(const char *fmt, ...);
 extern int ksu419_fd_registered;
 
+/* trace.c */
+void ksu419_trace(const char *fmt, ...);
+int ksu419_trace_init(void);
+void ksu419_trace_exit(void);
+
 /* policy.c */
 struct profile_entry {
 	struct list_head list;
