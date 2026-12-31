@@ -152,10 +152,17 @@ static void set_selinux_sid(struct cred *cred, const char *domain)
 	ksu419_trace("selinux secctx domain=%s sec=%lx\n", domain,
 		     (unsigned long)cred->security);
 	rc = security_secctx_to_secid(domain, strlen(domain), &sid);
-	if ((rc || !sid) && strcmp(domain, "u:r:init:s0")) {
-		/* ksu domain may not exist on stock policy; init is broad enough. */
-		domain = "u:r:init:s0";
-		ksu419_trace("selinux fallback to init\n");
+	if ((rc || !sid) && strcmp(domain, "u:r:shell:s0")) {
+		/*
+		 * Stock policy lacks the ksu domain. Do not fall back to init:
+		 * OPPO policy has type_transition init shell_exec:process
+		 * oppo_shell, and oppo_shell is denied service_manager find for
+		 * package/display, which kills libsu's RootServerMain before it
+		 * can broadcast its binder. shell has no exec transition on
+		 * shell_exec/zygote_exec and can find the system services.
+		 */
+		domain = "u:r:shell:s0";
+		ksu419_trace("selinux fallback to shell\n");
 		rc = security_secctx_to_secid(domain, strlen(domain), &sid);
 	}
 	if (rc || !sid) {

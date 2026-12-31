@@ -21,7 +21,10 @@ None of those mechanisms exist here.
 - Only exported symbols from `lkm/kallsyms-ksymtab.txt` plus `kln=`-resolved
   pointers; every pointer is checked for NULL at its call site.
 - No SELinux policy internals: root credentials get the `u:r:ksu:s0` SID (with
-  `u:r:init:s0` fallback) through exported `security_secctx_to_secid()`.
+  `u:r:shell:s0` fallback) through exported `security_secctx_to_secid()`.
+  Falling back to `u:r:init:s0` is wrong on OPPO: its policy transitions
+  `init` to `oppo_shell` on `shell_exec`, and `oppo_shell` cannot find the
+  `package`/`display` services needed by libsu's root service.
 - No `kobject_del()`, no fsnotify marks, no sys_call_table or `.text` patching.
 - fd install uses the `sys_enter` tracepoint (`tracepoint_probe_register_prio`)
   plus `task_work_add()`; if unavailable, fd install is disabled cleanly.
