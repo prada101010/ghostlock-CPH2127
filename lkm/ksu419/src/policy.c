@@ -130,47 +130,76 @@ int ksu419_set_app_profile(const struct app_profile __user *up)
 	return ret;
 }
 
-/* Read /data/system/packages.list in chunks; no seq_file or VFS hooks. */
+/*
+ * Read /data/system/packages.list in small order-0 chunks and pick the manager
+ * line. A 64 KiB single allocation (order-4) can fail at insmod time under
+ * memory fragmentation, which left manager_appid = 0 and disabled all hooks.
+ */
 static int crown_manager(void)
 {
 	struct file *f;
-	char *buf, *cursor;
+	char *buf;
+	char line[64];
+	size_t linelen = 0;
 	loff_t pos = 0;
 	ssize_t n;
-	char *line, *p;
 	int ret = 0;
+	bool found = false;
 
 	f = filp_open("/data/system/packages.list", O_RDONLY, 0);
-	if (IS_ERR(f))
+	if (IS_ERR(f)) {
+		ksu419_trace("crown open failed err=%ld\n", PTR_ERR(f));
 		return PTR_ERR(f);
+	}
 
-	buf = kmalloc(65536, GFP_KERNEL);
+	buf = kmalloc(1024, GFP_KERNEL);
 	if (!buf) {
+		ksu419_trace("crown kmalloc(1024) failed\n");
 		filp_close(f, NULL);
 		return -ENOMEM;
 	}
 
-	n = kernel_read(f, buf, 65535, &pos);
-	if (n <= 0) {
-		ret = (int)n;
-		goto out;
-	}
-	buf[n] = '\0';
-	cursor = buf;
-	while ((line = strsep(&cursor, "\n")) != NULL) {
-		if (!strncmp(line, KSU419_PACKAGE " ", sizeof(KSU419_PACKAGE))) {
-			strsep(&line, " ");
-			p = strsep(&line, " ");
-			if (p) {
-				unsigned long uid;
-				if (kstrtoul(p, 10, &uid) == 0)
-					ksu419_set_manager_appid((u32)uid);
-			}
+	for (;;) {
+		ssize_t i;
+
+		n = kernel_read(f, buf, 1024, &pos);
+		if (n < 0) {
+			ret = (int)n;
+			ksu419_trace("crown read failed err=%zd\n", n);
 			break;
+		}
+		if (n == 0)
+			break;
+
+		for (i = 0; i < n; i++) {
+			char c = buf[i];
+
+			if (c != '\n') {
+				if (linelen < sizeof(line) - 1)
+					line[linelen++] = c;
+				continue;
+			}
+			if (linelen) {
+				unsigned long uid;
+
+				line[linelen] = '\0';
+				if (!strncmp(line, KSU419_PACKAGE " ",
+					     sizeof(KSU419_PACKAGE)) &&
+				    kstrtoul(line + sizeof(KSU419_PACKAGE), 10,
+					     &uid) == 0) {
+					ksu419_set_manager_appid((u32)uid);
+					found = true;
+					goto out;
+				}
+			}
+			linelen = 0;
 		}
 	}
 
 out:
+	if (!found)
+		ksu419_trace("crown: %s not found (err=%d)\n",
+			     KSU419_PACKAGE, ret);
 	kfree(buf);
 	filp_close(f, NULL);
 	return ret;
