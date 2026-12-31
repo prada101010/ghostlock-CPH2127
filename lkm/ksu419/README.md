@@ -37,6 +37,11 @@ None of those mechanisms exist here.
   uid/euid/fsuid before and after every non-set*id syscall and kills the caller
   when they change, so deferring `commit_creds()` past that check avoids both
   the kill and the ColorOS anti-root event.
+- The same task_work callback detaches the caller's inherited seccomp filter
+  (`put_seccomp_filter` via `kln=`) after `commit_creds()`, matching upstream
+  KernelSU's root escape. Without this, root processes spawned from the manager
+  inherit the app's zygote filter and die with `SIGSYS` (e.g. `setgid` in
+  `RootServerMain`).
 
 ## Build
 
